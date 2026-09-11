@@ -904,7 +904,7 @@ fn build_funding_created(
         htlc_basepoint_privkey: opener_htlc_basepoint_privkey,
     };
     let (signature, htlc_signature) = config.sign_counterparty_commitment(&commitments, &holder);
-    assert!(htlc_signature.is_empty()); // There are no HTLCs in the initial commitment transaction.
+    assert_eq!(htlc_signature, Vec::<Signature>::new()); // There are no HTLCs in the initial commitment transaction.
 
     // Only track a new channel when this negotiation has not built a
     // `funding_created` yet. If it has, we are likely resending one for the
