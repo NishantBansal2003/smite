@@ -576,6 +576,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &instr.inputs,
                         &mut self.conn,
                         &mut self.channel_states,
+                        &mut self.revealed_pubkeys,
                     )?;
                     let encoded = Message::CommitmentSigned(cs).encode();
                     log::debug!(
@@ -593,6 +594,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &instr.inputs,
                         &mut self.conn,
                         &mut self.channel_states,
+                        &mut self.revealed_pubkeys,
                     )?;
                     let encoded = Message::RevokeAndAck(ra).encode();
                     log::debug!(
@@ -1119,7 +1121,8 @@ fn build_channel_ready(
 /// without updating any state.
 ///
 /// With `route_to_self`, the onion gains a forwarding hop for the target ahead
-/// of the final hop, over input 8's channel, so the target relays an
+/// of the final hop, over the alias its `channel_ready` gave us or else input
+/// 8's channel, so the target relays an
 /// `update_add_htlc` back to us instead of being the payee. The final hop is
 /// then paid inputs 9 and 10 rather than the incoming amount and expiry, the
 /// differences being the target's routing fee and CLTV delta.
@@ -1146,7 +1149,14 @@ fn build_update_add_htlc(
     let session_key = SecretKey::from_slice(&session_key_bytes).expect("valid private key");
     let mut builder = OnionBuilder::new(session_key).associated_data(payment_hash);
     let (final_amount_msat, final_cltv_expiry) = if route_to_self {
-        let short_channel_id = resolve_short_channel_id(variables, inputs[8]);
+        // Prefer the alias the counterparty's `channel_ready` gave us: it names
+        // the same channel, and a channel type negotiating `option_scid_alias`
+        // refuses to forward over anything else. Input 8 is what names the
+        // channel when no alias was offered.
+        let short_channel_id = channel_states
+            .get(&channel_id)
+            .and_then(|state| state.counterparty_scid_alias)
+            .unwrap_or(resolve_short_channel_id(variables, inputs[8]));
         let forward_amount_msat = resolve_amount(variables, inputs[9]);
         let forward_cltv_expiry = resolve_block_height(variables, inputs[10]);
         let forward =
@@ -1276,10 +1286,16 @@ fn build_commitment_signed(
     inputs: &[usize],
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
 ) -> Result<CommitmentSigned, ExecuteError> {
     let channel_id = resolve_channel_id(variables, inputs[0]);
 
-    drain_until_counterparty_per_commitment_point(conn, channel_states, channel_id)?;
+    drain_until_counterparty_per_commitment_point(
+        conn,
+        channel_states,
+        revealed_pubkeys,
+        channel_id,
+    )?;
 
     let Some(state) = channel_states.get_mut(&channel_id) else {
         return Ok(CommitmentSigned {
@@ -1339,12 +1355,13 @@ fn build_revoke_and_ack(
     inputs: &[usize],
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
 ) -> Result<RevokeAndAck, ExecuteError> {
     let channel_id = resolve_channel_id(variables, inputs[0]);
     let per_commitment_secret = resolve_private_key(variables, inputs[1]);
     let next_per_commitment_point = resolve_pubkey(variables, inputs[2]);
 
-    drain_until_counterparty_commitment_signed(conn, channel_states, channel_id)?;
+    drain_until_counterparty_commitment_signed(conn, channel_states, revealed_pubkeys, channel_id)?;
 
     // Record only the first `revoke_and_ack` of each commitment: the holder's
     // next per-commitment point is unknown exactly while we owe one, so a
@@ -1624,7 +1641,7 @@ fn recv_non_ping(
             }
             Message::RevokeAndAck(ref ra) => {
                 log::debug!("received revoke_and_ack on {}", ra.channel_id);
-                record_recv_revoke_and_ack(channel_states, ra)?;
+                record_recv_revoke_and_ack(channel_states, revealed_pubkeys, ra)?;
                 return Ok(msg);
             }
             Message::UpdateFailMalformedHtlc(ref ufm) => {
@@ -1770,6 +1787,7 @@ fn recv_explicit_bolt<M: FromMessage>(
 fn drain_until_counterparty_per_commitment_point(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     channel_id: ChannelId,
 ) -> Result<(), ExecuteError> {
     // Loop while the counterparty still owes us a point, yielding whether the
@@ -1782,9 +1800,19 @@ fn drain_until_counterparty_per_commitment_point(
             .then(|| state.counterparty_commitment_state().commitment_number == 0)
     }) {
         if awaiting_first_point {
-            recv_implicit_bolt::<ChannelReady>(conn, channel_states, RECV_CHANNEL_READY_TIMEOUT)?;
+            recv_implicit_bolt::<ChannelReady>(
+                conn,
+                channel_states,
+                revealed_pubkeys,
+                RECV_CHANNEL_READY_TIMEOUT,
+            )?;
         } else {
-            recv_implicit_bolt::<RevokeAndAck>(conn, channel_states, RECV_IDLE_TIMEOUT)?;
+            recv_implicit_bolt::<RevokeAndAck>(
+                conn,
+                channel_states,
+                revealed_pubkeys,
+                RECV_IDLE_TIMEOUT,
+            )?;
         }
     }
 
@@ -1830,13 +1858,19 @@ fn is_commitment_signed_owed(state: &ChannelState) -> bool {
 fn drain_until_counterparty_commitment_signed(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     channel_id: ChannelId,
 ) -> Result<(), ExecuteError> {
     while channel_states
         .get(&channel_id)
         .is_some_and(is_commitment_signed_owed)
     {
-        recv_implicit_bolt::<CommitmentSigned>(conn, channel_states, RECV_IDLE_TIMEOUT)?;
+        recv_implicit_bolt::<CommitmentSigned>(
+            conn,
+            channel_states,
+            revealed_pubkeys,
+            RECV_IDLE_TIMEOUT,
+        )?;
     }
 
     Ok(())
@@ -1960,7 +1994,8 @@ fn record_recv_funding_signed(
 }
 
 /// Records a received `channel_ready`'s `second_per_commitment_point` as the
-/// counterparty's next per-commitment point on the channel it identifies.
+/// counterparty's next per-commitment point on the channel it identifies, and
+/// its alias `short_channel_id` if it carries one.
 ///
 /// # Errors
 ///
@@ -1977,6 +2012,14 @@ fn record_recv_channel_ready(
     *state.next_counterparty_per_commitment_point_mut() =
         Some(channel_ready.second_per_commitment_point);
 
+    assert!(
+        !revealed_pubkeys.contains_key(&channel_ready.second_per_commitment_point)
+            || revealed_pubkeys.get(&channel_ready.second_per_commitment_point)
+                == Some(&KeyOrigin::TargetPcp {
+                    channel: channel_ready.channel_id,
+                    commitment_number: 1,
+                })
+    );
     // Record the `second_per_commitment_point` as a per-commitment point the
     // target revealed, for commitment number 1. It is unique, so record its
     // only origin.
@@ -1995,6 +2038,12 @@ fn record_recv_channel_ready(
             commitment_number: 1,
         },
     );
+
+    // Record the alias only when one is offered, so a resend that omits the
+    // TLV does not clear an alias an earlier `channel_ready` gave us.
+    if let Some(alias) = channel_ready.tlvs.short_channel_id {
+        state.counterparty_scid_alias = Some(alias);
+    }
 
     Ok(())
 }
@@ -2135,6 +2184,7 @@ fn record_recv_commitment_signed(
 /// message's `channel_id`.
 fn record_recv_revoke_and_ack(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     revoke_and_ack: &RevokeAndAck,
 ) -> Result<(), Violation> {
     let state = channel_states
@@ -2144,6 +2194,22 @@ fn record_recv_revoke_and_ack(
         Some(revoke_and_ack.next_per_commitment_point);
     let counterparty_side = state.holder.side.other();
     state.revoke_htlc_updates(counterparty_side);
+
+    assert!(
+        !revealed_pubkeys.contains_key(&revoke_and_ack.next_per_commitment_point)
+            || revealed_pubkeys.get(&revoke_and_ack.next_per_commitment_point)
+                == Some(&KeyOrigin::TargetPcp {
+                    channel: revoke_and_ack.channel_id,
+                    commitment_number: state.counterparty_commitment_state().commitment_number,
+                })
+    );
+    revealed_pubkeys.insert(
+        revoke_and_ack.next_per_commitment_point,
+        KeyOrigin::TargetPcp {
+            channel: revoke_and_ack.channel_id,
+            commitment_number: state.counterparty_commitment_state().commitment_number,
+        },
+    );
 
     Ok(())
 }
