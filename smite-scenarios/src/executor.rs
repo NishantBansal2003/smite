@@ -671,6 +671,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &instr.inputs,
                         &mut self.conn,
                         &mut self.channel_states,
+                        &mut self.revealed_pubkeys,
                         &mut self.gossip,
                     )?;
                     log::debug!("[{:?}] SettleChannel: settled", start.elapsed());
@@ -682,6 +683,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     reconnect(
                         &mut self.conn,
                         &mut self.channel_states,
+                        &mut self.negotiations,
                         &mut self.revealed_pubkeys,
                         &mut self.gossip,
                         &self.context,
@@ -1797,6 +1799,7 @@ fn settle_channel(
     inputs: &[usize],
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     gossip: &mut GossipState,
 ) -> Result<(), ExecuteError> {
     let channel_id = resolve_channel_id(variables, inputs[0]);
@@ -1833,6 +1836,7 @@ fn settle_channel(
                 drain_until_counterparty_per_commitment_point(
                     conn,
                     channel_states,
+                    revealed_pubkeys,
                     gossip,
                     channel_id,
                 )?;
@@ -1841,6 +1845,7 @@ fn settle_channel(
                 drain_until_counterparty_commitment_signed(
                     conn,
                     channel_states,
+                    revealed_pubkeys,
                     gossip,
                     channel_id,
                 )?;
@@ -1849,6 +1854,7 @@ fn settle_channel(
                 recv_implicit_bolt::<CommitmentSigned>(
                     conn,
                     channel_states,
+                    revealed_pubkeys,
                     gossip,
                     RECV_IDLE_TIMEOUT,
                 )?;
@@ -1879,11 +1885,17 @@ fn settle_channel(
 fn reconnect(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
+    negotiations: &mut HashMap<TemporaryChannelId, PendingChannel>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     gossip: &mut GossipState,
     context: &ProgramContext,
 ) -> Result<(), ExecuteError> {
     conn.reconnect()?;
+
+    // BOLT 2: after a reconnect, the target discards any `open_channel` it
+    // has not yet received a `funding_created` for, so the
+    // `temporary_channel_id` may be reused for a new negotiation.
+    negotiations.retain(|_, pending| pending.funding_built);
 
     // The target forgets our queries along with the connection, so answers
     // still owed on the old one will never arrive on the new one. Waiting on
