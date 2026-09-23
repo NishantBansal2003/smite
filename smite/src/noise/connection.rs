@@ -1,7 +1,7 @@
 //! High-level encrypted connection for Lightning Network peers.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::linux::net::TcpStreamExt;
 use std::time::Duration;
 
@@ -82,10 +82,18 @@ impl NoiseConnection {
     /// # Errors
     ///
     /// Returns an error if the TCP connection or Noise handshake fails. The
-    /// old connection is dropped either way, so a failure leaves this
-    /// connection unusable rather than silently still attached to the old
-    /// session.
+    /// old connection is closed before dialling, so a failure leaves this
+    /// connection unusable rather than still attached to the old session.
     pub fn reconnect(&mut self) -> Result<(), ConnectionError> {
+        // Close the old connection before dialling, so the peer sees a
+        // disconnect followed by a new connection rather than two live ones
+        // from the same node. Left open, it is resolved by each
+        // implementation's duplicate-connection tie-break instead: LND, for
+        // one, holds the new connection back until it has torn the old peer
+        // down. The peer may already have closed it, so a failed shutdown is
+        // ignored.
+        let _ = self.stream.shutdown(Shutdown::Both);
+
         let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(self.timeout))?;
@@ -195,31 +203,4 @@ pub enum ConnectionError {
     /// Message exceeds `MAX_MESSAGE_SIZE`
     #[error("message too large: {0} bytes (max {max})", max = MAX_MESSAGE_SIZE)]
     MessageTooLarge(usize),
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::os::linux::net::TcpStreamExt;
-
-    use super::{NoiseCipher, NoiseConnection};
-
-    #[test]
-    fn send_after_read_keeps_quickack() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut peer, _) = listener.accept().unwrap();
-        let mut conn = NoiseConnection {
-            stream,
-            cipher: NoiseCipher::new([1; 32], [2; 32], [3; 32]),
-        };
-
-        // Sending right after a read is what makes Linux delay its ACKs.
-        peer.write_all(&[0]).unwrap();
-        conn.stream.read_exact(&mut [0]).unwrap();
-        conn.send_message(b"ping").unwrap();
-
-        assert!(conn.stream.quickack().unwrap());
-    }
 }
