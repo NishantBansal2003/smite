@@ -314,6 +314,12 @@ pub struct Executor<C, B, R> {
     /// Gossip learnt from the target and gossip queries awaiting its answers,
     /// updated wherever a message is received.
     gossip: GossipState,
+    /// Channels whose cooperative close has completed and whose state has been
+    /// removed from `channel_states`. Remembered so a `channel_ready` the target
+    /// legitimately sent for the channel before the close (e.g. right after the
+    /// funding confirmed) that we only read after tearing the channel down is
+    /// recognized as the stale in-flight message it is, not a `Violation`.
+    closed_channels: HashSet<ChannelId>,
 }
 
 impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
@@ -341,6 +347,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             unmined_txids: HashSet::new(),
             mined_txids: HashSet::new(),
             gossip: GossipState::default(),
+            closed_channels: HashSet::new(),
         }
     }
 
@@ -663,6 +670,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.conn,
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
+                        &self.closed_channels,
                         &mut self.gossip,
                     )?;
                     let encoded = Message::CommitmentSigned(cs).encode();
@@ -682,6 +690,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.conn,
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
+                        &self.closed_channels,
                         &mut self.gossip,
                     )?;
                     let encoded = Message::RevokeAndAck(ra).encode();
@@ -701,6 +710,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.conn,
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
+                        &self.closed_channels,
                         &mut self.gossip,
                     )?;
                     log::debug!("[{:?}] SettleChannel: settled", start.elapsed());
@@ -712,6 +722,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     reconnect(
                         &mut self.conn,
                         &mut self.channel_states,
+                        &self.closed_channels,
                         &mut self.negotiations,
                         &mut self.revealed_pubkeys,
                         &mut self.gossip,
@@ -755,6 +766,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                             &mut self.conn,
                             &mut self.channel_states,
                             &mut self.revealed_pubkeys,
+                            &self.closed_channels,
                             &mut self.gossip,
                         )?;
                     }
@@ -809,6 +821,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                             &mut self.conn,
                             &mut self.channel_states,
                             &mut self.revealed_pubkeys,
+                            &self.closed_channels,
                             &mut self.gossip,
                         )?;
                     }
@@ -872,6 +885,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.conn,
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
+                        &self.closed_channels,
                         &mut self.gossip,
                         RECV_IDLE_TIMEOUT,
                     )?;
@@ -901,6 +915,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.conn,
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
+                        &self.closed_channels,
                         &mut self.gossip,
                         RECV_IDLE_TIMEOUT,
                     )?;
@@ -924,6 +939,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.conn,
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
+                        &self.closed_channels,
                         &mut self.gossip,
                         RECV_IDLE_TIMEOUT,
                     )?;
@@ -950,6 +966,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.conn,
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
+                        &self.closed_channels,
                         &mut self.gossip,
                         RECV_IDLE_TIMEOUT,
                     )?;
@@ -960,8 +977,11 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     );
                     // The close is signed on both sides, so the channel is gone:
                     // stop tracking it, as a later operation naming it must
-                    // treat it as the unknown channel it now is.
+                    // treat it as the unknown channel it now is. It is remembered
+                    // as closed so a `channel_ready` still in flight from before
+                    // the close is not mistaken for one on an unknown channel.
                     self.channel_states.remove(&cs.channel_id);
+                    self.closed_channels.insert(cs.channel_id);
                     None
                 }
 
@@ -984,6 +1004,8 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &instr.inputs,
                         &mut self.conn,
                         &mut self.channel_states,
+                        &mut self.revealed_pubkeys,
+                        &mut self.closed_channels,
                         &mut self.gossip,
                     )?;
                     log::debug!("[{:?}] RecvClosingSigned: fee agreed", start.elapsed());
@@ -997,6 +1019,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                             &mut self.conn,
                             &mut self.channel_states,
                             &mut self.revealed_pubkeys,
+                            &self.closed_channels,
                             &mut self.gossip,
                             RECV_CHANNEL_READY_TIMEOUT,
                         )?;
@@ -1695,6 +1718,7 @@ fn build_commitment_signed(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
 ) -> Result<CommitmentSigned, ExecuteError> {
     let channel_id = resolve_channel_id(variables, inputs[0]);
@@ -1703,6 +1727,7 @@ fn build_commitment_signed(
         conn,
         channel_states,
         revealed_pubkeys,
+        closed_channels,
         gossip,
         channel_id,
     )?;
@@ -1786,6 +1811,7 @@ fn build_revoke_and_ack(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
 ) -> Result<RevokeAndAck, ExecuteError> {
     let channel_id = resolve_channel_id(variables, inputs[0]);
@@ -1796,6 +1822,7 @@ fn build_revoke_and_ack(
         conn,
         channel_states,
         revealed_pubkeys,
+        closed_channels,
         gossip,
         channel_id,
     )?;
@@ -1929,6 +1956,7 @@ fn settle_channel(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
 ) -> Result<(), ExecuteError> {
     let channel_id = resolve_channel_id(variables, inputs[0]);
@@ -1966,6 +1994,7 @@ fn settle_channel(
                     conn,
                     channel_states,
                     revealed_pubkeys,
+                    closed_channels,
                     gossip,
                     channel_id,
                 )?;
@@ -1975,6 +2004,7 @@ fn settle_channel(
                     conn,
                     channel_states,
                     revealed_pubkeys,
+                    closed_channels,
                     gossip,
                     channel_id,
                 )?;
@@ -1984,6 +2014,7 @@ fn settle_channel(
                     conn,
                     channel_states,
                     revealed_pubkeys,
+                    closed_channels,
                     gossip,
                     RECV_IDLE_TIMEOUT,
                 )?;
@@ -2014,6 +2045,7 @@ fn settle_channel(
 fn reconnect(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
+    closed_channels: &HashSet<ChannelId>,
     negotiations: &mut HashMap<TemporaryChannelId, PendingChannel>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     gossip: &mut GossipState,
@@ -2046,6 +2078,7 @@ fn reconnect(
         conn,
         channel_states,
         revealed_pubkeys,
+        closed_channels,
         gossip,
         RECV_IDLE_TIMEOUT,
     )?;
@@ -2217,12 +2250,21 @@ fn recv_closing_signed(
     inputs: &[usize],
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &mut HashSet<ChannelId>,
     gossip: &mut GossipState,
 ) -> Result<(), ExecuteError> {
     let channel_id = resolve_channel_id(variables, inputs[0]);
     let proposed_fee_satoshis = resolve_amount(variables, inputs[3]);
 
-    let cs: ClosingSigned = recv_explicit_bolt(conn, channel_states, gossip, RECV_IDLE_TIMEOUT)?;
+    let cs: ClosingSigned = recv_explicit_bolt(
+        conn,
+        channel_states,
+        revealed_pubkeys,
+        closed_channels,
+        gossip,
+        RECV_IDLE_TIMEOUT,
+    )?;
     log::debug!(
         "received closing_signed on {}: fee={}",
         cs.channel_id,
@@ -2243,8 +2285,10 @@ fn recv_closing_signed(
 
     // The close is agreed on both sides, so the channel is gone: stop tracking
     // it, as a later operation naming it must treat it as the unknown channel
-    // it now is.
+    // it now is. It is remembered as closed so a `channel_ready` still in flight
+    // from before the close is not mistaken for one on an unknown channel.
     channel_states.remove(&channel_id);
+    closed_channels.insert(channel_id);
     Ok(())
 }
 
@@ -2579,6 +2623,7 @@ fn recv_non_ping(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
     timeout: Duration,
 ) -> Result<Message, ExecuteError> {
@@ -2595,7 +2640,7 @@ fn recv_non_ping(
             }
             Message::ChannelReady(ref cr) => {
                 log::debug!("received channel_ready on {}", cr.channel_id);
-                record_recv_channel_ready(channel_states, revealed_pubkeys, cr)?;
+                record_recv_channel_ready(channel_states, revealed_pubkeys, closed_channels, cr)?;
                 return Ok(msg);
             }
             Message::UpdateAddHtlc(ref ua) => {
@@ -2718,6 +2763,7 @@ fn recv_implicit_bolt<M: FromMessage>(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
     timeout: Duration,
 ) -> Result<M, ExecuteError> {
@@ -2727,7 +2773,14 @@ fn recv_implicit_bolt<M: FromMessage>(
         M::TYPE
     );
     loop {
-        let msg = recv_non_ping(conn, channel_states, revealed_pubkeys, gossip, timeout)?;
+        let msg = recv_non_ping(
+            conn,
+            channel_states,
+            revealed_pubkeys,
+            closed_channels,
+            gossip,
+            timeout,
+        )?;
         if !is_implicitly_handled(msg.msg_type()) {
             return Err(ExecuteError::UnexpectedMessage {
                 expected: M::TYPE,
@@ -2758,6 +2811,7 @@ fn recv_explicit_bolt<M: FromMessage>(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
     timeout: Duration,
 ) -> Result<M, ExecuteError> {
@@ -2767,7 +2821,14 @@ fn recv_explicit_bolt<M: FromMessage>(
         M::TYPE
     );
     let msg = loop {
-        let msg = recv_non_ping(conn, channel_states, revealed_pubkeys, gossip, timeout)?;
+        let msg = recv_non_ping(
+            conn,
+            channel_states,
+            revealed_pubkeys,
+            closed_channels,
+            gossip,
+            timeout,
+        )?;
         if !is_implicitly_handled(msg.msg_type()) {
             break msg;
         }
@@ -2799,6 +2860,7 @@ fn drain_until_counterparty_per_commitment_point(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
     channel_id: ChannelId,
 ) -> Result<(), ExecuteError> {
@@ -2816,6 +2878,7 @@ fn drain_until_counterparty_per_commitment_point(
                 conn,
                 channel_states,
                 revealed_pubkeys,
+                closed_channels,
                 gossip,
                 RECV_CHANNEL_READY_TIMEOUT,
             )?;
@@ -2824,6 +2887,7 @@ fn drain_until_counterparty_per_commitment_point(
                 conn,
                 channel_states,
                 revealed_pubkeys,
+                closed_channels,
                 gossip,
                 RECV_IDLE_TIMEOUT,
             )?;
@@ -2873,6 +2937,7 @@ fn drain_until_counterparty_commitment_signed(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
     channel_id: ChannelId,
 ) -> Result<(), ExecuteError> {
@@ -2884,6 +2949,7 @@ fn drain_until_counterparty_commitment_signed(
             conn,
             channel_states,
             revealed_pubkeys,
+            closed_channels,
             gossip,
             RECV_IDLE_TIMEOUT,
         )?;
@@ -2906,6 +2972,7 @@ fn drain_until_channel_range_answered(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
 ) -> Result<(), ExecuteError> {
     while gossip.channel_range_query_end.is_some() {
@@ -2913,6 +2980,7 @@ fn drain_until_channel_range_answered(
             conn,
             channel_states,
             revealed_pubkeys,
+            closed_channels,
             gossip,
             RECV_IDLE_TIMEOUT,
         )?;
@@ -2936,6 +3004,7 @@ fn drain_until_short_channel_ids_answered(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
 ) -> Result<(), ExecuteError> {
     while gossip.short_channel_ids_query_pending {
@@ -2943,6 +3012,7 @@ fn drain_until_short_channel_ids_answered(
             conn,
             channel_states,
             revealed_pubkeys,
+            closed_channels,
             gossip,
             RECV_IDLE_TIMEOUT,
         )?;
@@ -3078,15 +3148,23 @@ fn record_recv_funding_signed(
 /// # Errors
 ///
 /// Returns [`Violation::UnknownChannel`] if no channel state exists for the
-/// message's `channel_id`.
+/// message's `channel_id` and the channel was never one we closed. A
+/// `channel_ready` for a channel we have already closed is a stale message the
+/// target sent before the close and we only now read, so it is ignored.
 fn record_recv_channel_ready(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    closed_channels: &HashSet<ChannelId>,
     channel_ready: &ChannelReady,
 ) -> Result<(), Violation> {
-    let state = channel_states
-        .get_mut(&channel_ready.channel_id)
-        .ok_or(Violation::UnknownChannel(channel_ready.channel_id))?;
+    let Some(state) = channel_states.get_mut(&channel_ready.channel_id) else {
+        // A `channel_ready` for a channel we closed crossed our teardown on the
+        // wire; ignore it. One for a channel we never funded is a violation.
+        if closed_channels.contains(&channel_ready.channel_id) {
+            return Ok(());
+        }
+        return Err(Violation::UnknownChannel(channel_ready.channel_id));
+    };
 
     // Record the point only from the first `channel_ready`, which BOLT 2
     // requires the counterparty to retransmit after a reconnect. Past
