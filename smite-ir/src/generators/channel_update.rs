@@ -34,7 +34,7 @@ impl Generator for ChannelUpdateGenerator {
         let htlc_maximum_msat = builder.pick_variable(VariableType::Amount, rng);
 
         let msg = builder.append(
-            Operation::BuildChannelUpdate,
+            Operation::BuildChannelUpdate { malformation: None },
             &[
                 node_sk,
                 chain_hash,

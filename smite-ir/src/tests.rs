@@ -268,7 +268,7 @@ fn display_build_channel_announcement_program() {
             inputs: vec![],
         },
         Instruction {
-            operation: Operation::BuildChannelAnnouncement,
+            operation: Operation::BuildChannelAnnouncement { malformation: None },
             inputs: vec![0, 1, 2, 3, 4, 5, 6],
         },
         Instruction {
@@ -290,7 +290,7 @@ fn display_build_channel_announcement_program() {
         format!("v4 = LoadPrivateKey(0x{z31}02)"),
         format!("v5 = LoadPrivateKey(0x{z31}03)"),
         format!("v6 = LoadPrivateKey(0x{z31}04)"),
-        "v7 = BuildChannelAnnouncement(v0, v1, v2, v3, v4, v5, v6)".into(),
+        "v7 = BuildChannelAnnouncement{malformation=none}(v0, v1, v2, v3, v4, v5, v6)".into(),
         "SendMessage(v7)".into(),
     ];
     assert_eq!(lines.len(), expected.len(), "line count mismatch");
@@ -324,6 +324,7 @@ fn display_build_node_announcement_program() {
             operation: Operation::BuildNodeAnnouncement {
                 rgb_color: [0x11, 0x22, 0x33],
                 alias,
+                malformation: None,
             },
             inputs: vec![0, 1, 2, 3],
         },
@@ -344,7 +345,9 @@ fn display_build_node_announcement_program() {
         "v1 = LoadFeatures()".into(),
         "v2 = LoadTimestamp(1700000000)".into(),
         "v3 = LoadBytes()".into(),
-        format!("v4 = BuildNodeAnnouncement{{rgb=0x112233, alias={alias_hex}}}(v0, v1, v2, v3)"),
+        format!(
+            "v4 = BuildNodeAnnouncement{{rgb=0x112233, alias={alias_hex}, malformation=none}}(v0, v1, v2, v3)"
+        ),
         "SendMessage(v4)".into(),
     ];
     assert_eq!(lines.len(), expected.len(), "line count mismatch");
@@ -402,7 +405,7 @@ fn display_build_channel_update_program() {
             inputs: vec![],
         },
         Instruction {
-            operation: Operation::BuildChannelUpdate,
+            operation: Operation::BuildChannelUpdate { malformation: None },
             inputs: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
         },
         Instruction {
@@ -428,7 +431,8 @@ fn display_build_channel_update_program() {
         "v8 = LoadForwardingFee(1000)".into(),
         "v9 = LoadForwardingFee(100)".into(),
         "v10 = LoadAmount(99000000)".into(),
-        "v11 = BuildChannelUpdate(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10)".into(),
+        "v11 = BuildChannelUpdate{malformation=none}(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10)"
+            .into(),
         "SendMessage(v11)".into(),
     ];
     assert_eq!(lines.len(), expected.len(), "line count mismatch");
@@ -479,7 +483,7 @@ fn display_build_announcement_signatures_program() {
             inputs: vec![],
         },
         Instruction {
-            operation: Operation::BuildAnnouncementSignatures,
+            operation: Operation::BuildAnnouncementSignatures { malformation: None },
             inputs: vec![0, 1, 2, 3, 4, 5, 6, 7],
         },
         Instruction {
@@ -503,7 +507,8 @@ fn display_build_announcement_signatures_program() {
         "v5 = LoadTargetPubkeyFromContext()".into(),
         format!("v6 = LoadPrivateKey(0x{z31}02)"),
         "v7 = LoadTargetPubkeyFromContext()".into(),
-        "v8 = BuildAnnouncementSignatures(v0, v1, v2, v3, v4, v5, v6, v7)".into(),
+        "v8 = BuildAnnouncementSignatures{malformation=none}(v0, v1, v2, v3, v4, v5, v6, v7)"
+            .into(),
         "SendMessage(v8)".into(),
     ];
     assert_eq!(lines.len(), expected.len(), "line count mismatch");
@@ -666,7 +671,7 @@ fn postcard_roundtrip() {
                 inputs: vec![],
             },
             Instruction {
-                operation: Operation::SendFundingCreated,
+                operation: Operation::SendFundingCreated { malformation: None },
                 inputs: vec![11, 0, 8, 3],
             },
         ],
@@ -839,7 +844,7 @@ fn displays_send_funding_created_recv_funding_signed_program() {
         },
         // Build and send funding_created.
         Instruction {
-            operation: Operation::SendFundingCreated,
+            operation: Operation::SendFundingCreated { malformation: None },
             inputs: vec![4, 0, 5, 6],
         },
         // receive funding_signed.
@@ -864,7 +869,7 @@ fn displays_send_funding_created_recv_funding_signed_program() {
         "v4 = CreateFundingTransaction(v1, v1, v2, v3)".into(),
         format!("v5 = LoadPrivateKey(0x{z31}02)"),
         format!("v6 = LoadChannelId(0x{b32})"),
-        "v7 = SendFundingCreated(v4, v0, v5, v6)".into(),
+        "v7 = SendFundingCreated{malformation=none}(v4, v0, v5, v6)".into(),
         "v8 = RecvFundingSigned(v7)".into(),
     ];
 
@@ -1263,7 +1268,7 @@ fn generated_funding_created_program_structure() {
 
     // Must end with SendFundingCreated, RecvFundingSigned, BroadcastTransaction.
     assert!(
-        matches!(ops[ops.len() - 3], Operation::SendFundingCreated),
+        matches!(ops[ops.len() - 3], Operation::SendFundingCreated { .. }),
         "third-to-last instruction should be SendFundingCreated",
     );
     assert!(
@@ -1380,7 +1385,7 @@ fn generated_funding_flow_program_structure() {
 
     // Key operations must appear in protocol order.
     let recv_accept_channel = find_operation!(program, Operation::RecvAcceptChannel);
-    let send_funding_created = find_operation!(program, Operation::SendFundingCreated);
+    let send_funding_created = find_operation!(program, Operation::SendFundingCreated { .. });
     let recv_funding_signed = find_operation!(program, Operation::RecvFundingSigned);
     let broadcast_transaction = find_operation!(program, Operation::BroadcastTransaction);
     let send_channel_ready = find_operation!(program, Operation::SendChannelReady { .. });
@@ -1442,7 +1447,7 @@ fn generated_channel_announcement_program_structure() {
     );
     let build_count = ops
         .iter()
-        .filter(|op| matches!(op, Operation::BuildChannelAnnouncement))
+        .filter(|op| matches!(op, Operation::BuildChannelAnnouncement { .. }))
         .count();
     assert_eq!(
         build_count, 1,
@@ -1471,7 +1476,7 @@ fn generated_channel_announcement_commits_to_its_funding_output() {
 
     let create_idx = find_operation!(program, Operation::CreateFundingTransaction);
     let lookup_idx = find_operation!(program, Operation::LookupShortChannelId);
-    let build_idx = find_operation!(program, Operation::BuildChannelAnnouncement);
+    let build_idx = find_operation!(program, Operation::BuildChannelAnnouncement { .. });
 
     let create = &program.instructions[create_idx];
     let lookup = &program.instructions[lookup_idx];
@@ -1613,7 +1618,7 @@ fn generated_channel_update_program_structure() {
     );
     let build_count = ops
         .iter()
-        .filter(|op| matches!(op, Operation::BuildChannelUpdate))
+        .filter(|op| matches!(op, Operation::BuildChannelUpdate { .. }))
         .count();
     assert_eq!(build_count, 1, "expected exactly one BuildChannelUpdate");
 }
@@ -2061,6 +2066,7 @@ fn param_mutator_modifies_node_announcement_params() {
         Operation::BuildNodeAnnouncement {
             rgb_color: original_rgb,
             alias: original_alias,
+            malformation: None,
         },
         &[sk, features, timestamp, addresses],
     );
@@ -2073,8 +2079,9 @@ fn param_mutator_modifies_node_announcement_params() {
         mutator.mutate(&mut program, &mut rng);
     }
 
-    let Operation::BuildNodeAnnouncement { rgb_color, alias } =
-        &program.instructions[build_idx].operation
+    let Operation::BuildNodeAnnouncement {
+        rgb_color, alias, ..
+    } = &program.instructions[build_idx].operation
     else {
         panic!("operation type changed");
     };

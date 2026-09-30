@@ -77,7 +77,7 @@ impl Generator for ChannelAnnouncementGenerator {
 
         // Build and send channel_announcement.
         let msg = builder.append(
-            Operation::BuildChannelAnnouncement,
+            Operation::BuildChannelAnnouncement { malformation: None },
             &[
                 features,
                 chain_hash,

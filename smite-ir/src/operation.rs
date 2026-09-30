@@ -16,7 +16,7 @@ use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 use smite::bolt::{ChannelTypeVariant, ShortChannelId};
 
-use super::VariableType;
+use super::{Malformation, VariableType};
 
 /// An IR operation.  Each instruction in a program contains one operation plus
 /// input variable indices.
@@ -148,7 +148,10 @@ pub enum Operation {
     ///   4: `node_sk_2`        (`PrivateKey`) -- derives `node_id_2`
     ///   5: `bitcoin_sk_1`     (`PrivateKey`) -- derives `bitcoin_key_1`
     ///   6: `bitcoin_sk_2`     (`PrivateKey`) -- derives `bitcoin_key_2`
-    BuildChannelAnnouncement,
+    BuildChannelAnnouncement {
+        /// [`Malformation`] to overwrite one of the computed signatures.
+        malformation: Option<Malformation>,
+    },
     /// Build a `node_announcement` message (BOLT 7, type 257).
     ///
     /// `rgb_color` and `alias` are op-level params (not variable inputs) so the
@@ -164,6 +167,8 @@ pub enum Operation {
         rgb_color: [u8; 3],
         /// 32-byte node alias, zero-padded.
         alias: [u8; 32],
+        /// [`Malformation`] to overwrite the computed signature.
+        malformation: Option<Malformation>,
     },
     /// Build a `channel_update` message (BOLT 7, type 258).
     ///
@@ -183,7 +188,10 @@ pub enum Operation {
     ///   8: `fee_base_msat` (`ForwardingFee`)
     ///   9: `fee_proportional_millionths` (`ForwardingFee`)
     ///  10: `htlc_maximum_msat` (`Amount`)
-    BuildChannelUpdate,
+    BuildChannelUpdate {
+        /// [`Malformation`] to overwrite the computed signature.
+        malformation: Option<Malformation>,
+    },
     /// Build an `announcement_signatures` message (BOLT 7, type 259).
     ///
     /// Signs the `channel_announcement` body with our node and bitcoin secret
@@ -200,7 +208,10 @@ pub enum Operation {
     ///   5: `node_id_2`        (`Point`)      -- target's node public key
     ///   6: `bitcoin_sk_1`     (`PrivateKey`) -- our bitcoin signing key
     ///   7: `bitcoin_key_2`    (`Point`)      -- target's bitcoin public key
-    BuildAnnouncementSignatures,
+    BuildAnnouncementSignatures {
+        /// [`Malformation`] to overwrite one of the computed signatures.
+        malformation: Option<Malformation>,
+    },
 
     // -- Act: side effects against the target --
     /// Send an encoded message over the connection.
@@ -218,7 +229,11 @@ pub enum Operation {
     ///   1: `opener_funding_privkey` (`PrivateKey`)
     ///   2: `opener_htlc_basepoint_privkey` (`PrivateKey`)
     ///   3: `temporary_channel_id` (`ChannelId`)
-    SendFundingCreated,
+    SendFundingCreated {
+        /// [`Malformation`] to overwrite the derived funding outpoint or
+        /// computed signature.
+        malformation: Option<Malformation>,
+    },
     /// Build and send a `channel_ready` message (BOLT 2, type 36).
     ///
     /// The alias TLV is optional in `channel_ready`. Since every `u64` is a
@@ -266,13 +281,18 @@ pub enum Operation {
         /// `update_add_htlc` back to us so we can exercise receiving and
         /// resolving one.
         route_to_self: bool,
+        /// [`Malformation`] to overwrite the constructed onion packet.
+        malformation: Option<Malformation>,
     },
     /// Build and send a `commitment_signed` message (BOLT 2, type 132) for the
     /// channel's next commitment.
     ///
     /// Inputs (1):
     ///   0: `channel_id` (`ChannelId`)
-    SendCommitmentSigned,
+    SendCommitmentSigned {
+        /// [`Malformation`] to overwrite the computed signature.
+        malformation: Option<Malformation>,
+    },
     /// Build and send an `update_fulfill_htlc` message (BOLT 2, type 130),
     /// redeeming an HTLC the target offered us.
     ///
@@ -467,7 +487,10 @@ pub enum Operation {
     ///   3: `fee_satoshis` (`Amount`)
     ///   4: `min_fee_satoshis` (`Amount`)
     ///   5: `max_fee_satoshis` (`Amount`)
-    SendClosingSigned,
+    SendClosingSigned {
+        /// [`Malformation`] to overwrite the computed signature.
+        malformation: Option<Malformation>,
+    },
     /// Receive the counterparty's `closing_signed`. If it settles on a fee
     /// other than the one we proposed, answer with a `closing_signed` agreeing
     /// to it, as BOLT 2 has the funder do once the fee ranges overlap, so the
@@ -766,10 +789,20 @@ fn format_hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Format a malformation as `malformation@<offset>=<hex>`. Returns
+/// `malformation=none` when there is none.
+fn format_malformation(malformation: Option<&Malformation>) -> String {
+    match malformation {
+        Some(m) => format!("malformation@{}={}", m.offset, format_hex(&m.bytes)),
+        None => "malformation=none".to_string(),
+    }
+}
+
 /// Print an Operation. Operations that take no variable inputs include parens
 /// (e.g., `LoadAmount(100000)`, `LoadChainHashFromContext()`). Operations that do take
 /// inputs omit parens so `Program::Display` can append them `(v0, v1, ...)`.
 impl fmt::Display for Operation {
+    #[allow(clippy::too_many_lines)] // one arm per operation variant
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LoadAmount(v) => write!(f, "LoadAmount({v})"),
@@ -806,31 +839,57 @@ impl fmt::Display for Operation {
             Self::ExtractAcceptChannel(field) => write!(f, "Extract{field}"),
             Self::CreateFundingTransaction => write!(f, "CreateFundingTransaction"),
             Self::BuildOpenChannel => write!(f, "BuildOpenChannel"),
-            Self::BuildChannelAnnouncement => write!(f, "BuildChannelAnnouncement"),
-            Self::BuildNodeAnnouncement { rgb_color, alias } => write!(
+            Self::BuildChannelAnnouncement { malformation } => write!(
                 f,
-                "BuildNodeAnnouncement{{rgb={}, alias={}}}",
+                "BuildChannelAnnouncement{{{}}}",
+                format_malformation(malformation.as_ref())
+            ),
+            Self::BuildNodeAnnouncement {
+                rgb_color,
+                alias,
+                malformation,
+            } => write!(
+                f,
+                "BuildNodeAnnouncement{{rgb={}, alias={}, {}}}",
                 format_hex(rgb_color),
                 format_hex(alias),
+                format_malformation(malformation.as_ref()),
             ),
-            Self::BuildChannelUpdate => write!(f, "BuildChannelUpdate"),
-            Self::BuildAnnouncementSignatures => write!(f, "BuildAnnouncementSignatures"),
+            Self::BuildChannelUpdate { malformation } => write!(
+                f,
+                "BuildChannelUpdate{{{}}}",
+                format_malformation(malformation.as_ref())
+            ),
+            Self::BuildAnnouncementSignatures { malformation } => write!(
+                f,
+                "BuildAnnouncementSignatures{{{}}}",
+                format_malformation(malformation.as_ref())
+            ),
             Self::SendMessage => write!(f, "SendMessage"),
             Self::SendOpenChannel => write!(f, "SendOpenChannel"),
-            Self::SendFundingCreated => write!(f, "SendFundingCreated"),
+            Self::SendFundingCreated { malformation } => write!(
+                f,
+                "SendFundingCreated{{{}}}",
+                format_malformation(malformation.as_ref())
+            ),
             Self::SendChannelReady { include_alias } => {
                 write!(f, "SendChannelReady{{include_alias={include_alias}}}")
             }
-            Self::SendUpdateAddHtlc { route_to_self } => {
-                write!(f, "SendUpdateAddHtlc{{route_to_self={route_to_self}}}")
-            }
+            Self::SendUpdateAddHtlc {
+                route_to_self,
+                malformation,
+            } => write!(
+                f,
+                "SendUpdateAddHtlc{{route_to_self={route_to_self}, {}}}",
+                format_malformation(malformation.as_ref())
+            ),
             Self::SendUpdateFulfillHtlc => write!(f, "SendUpdateFulfillHtlc"),
             Self::SendUpdateFailHtlc => write!(f, "SendUpdateFailHtlc"),
             Self::SendUpdateFailMalformedHtlc => write!(f, "SendUpdateFailMalformedHtlc"),
             Self::SendUpdateFee => write!(f, "SendUpdateFee"),
             Self::SendChannelReestablish => write!(f, "SendChannelReestablish"),
             Self::Reconnect => write!(f, "Reconnect()"),
-            Self::SendCommitmentSigned => write!(f, "SendCommitmentSigned"),
+            Self::SendCommitmentSigned { .. } => write!(f, "SendCommitmentSigned"),
             Self::SendRevokeAndAck => write!(f, "SendRevokeAndAck"),
             Self::SettleChannel => write!(f, "SettleChannel"),
             Self::SendGossipTimestampFilter => write!(f, "SendGossipTimestampFilter"),
@@ -860,7 +919,11 @@ impl fmt::Display for Operation {
             Self::RecvShutdown => write!(f, "RecvShutdown"),
             Self::SendClosingComplete => write!(f, "SendClosingComplete"),
             Self::RecvClosingSig => write!(f, "RecvClosingSig()"),
-            Self::SendClosingSigned => write!(f, "SendClosingSigned"),
+            Self::SendClosingSigned { malformation } => write!(
+                f,
+                "SendClosingSigned{{{}}}",
+                format_malformation(malformation.as_ref())
+            ),
             Self::RecvClosingSigned => write!(f, "RecvClosingSigned"),
             Self::RecvChannelReady => write!(f, "RecvChannelReady()"),
             Self::MineBlocks(v) => write!(f, "MineBlocks({v})"),
@@ -908,10 +971,10 @@ impl Operation {
             Self::ExtractAcceptChannel(field) => Some(field.output_type()),
             Self::CreateFundingTransaction => Some(VariableType::FundingTransaction),
             Self::BuildOpenChannel => Some(VariableType::OpenChannelMessage),
-            Self::BuildChannelAnnouncement
+            Self::BuildChannelAnnouncement { .. }
             | Self::BuildNodeAnnouncement { .. }
-            | Self::BuildChannelUpdate
-            | Self::BuildAnnouncementSignatures => Some(VariableType::Message),
+            | Self::BuildChannelUpdate { .. }
+            | Self::BuildAnnouncementSignatures { .. } => Some(VariableType::Message),
             Self::SendMessage
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc { .. }
@@ -923,21 +986,21 @@ impl Operation {
             | Self::Reconnect
             | Self::SendClosingComplete
             | Self::RecvClosingSig
-            | Self::SendClosingSigned
+            | Self::SendClosingSigned { .. }
             | Self::RecvClosingSigned
             | Self::SendGossipTimestampFilter
             | Self::SendQueryChannelRange { .. }
             | Self::SendReplyChannelRange
             | Self::SendQueryShortChannelIds { .. }
             | Self::SendReplyShortChannelIdsEnd
-            | Self::SendCommitmentSigned
+            | Self::SendCommitmentSigned { .. }
             | Self::SendRevokeAndAck
             | Self::SettleChannel
             | Self::RecvChannelReady
             | Self::MineBlocks(_)
             | Self::BroadcastTransaction => None,
             Self::SendOpenChannel => Some(VariableType::SentOpenChannel),
-            Self::SendFundingCreated => Some(VariableType::SentFundingCreated),
+            Self::SendFundingCreated { .. } => Some(VariableType::SentFundingCreated),
             Self::SendShutdown => Some(VariableType::SentShutdown),
             Self::RecvAcceptChannel => Some(VariableType::AcceptChannel),
         }
@@ -1012,7 +1075,7 @@ impl Operation {
                 VariableType::Features,     // channel_type
             ],
 
-            Self::BuildChannelAnnouncement => vec![
+            Self::BuildChannelAnnouncement { .. } => vec![
                 VariableType::Features,       // features
                 VariableType::ChainHash,      // chain_hash
                 VariableType::ShortChannelId, // short_channel_id
@@ -1029,7 +1092,7 @@ impl Operation {
                 VariableType::Bytes,      // addresses
             ],
 
-            Self::BuildChannelUpdate => vec![
+            Self::BuildChannelUpdate { .. } => vec![
                 VariableType::PrivateKey,     // node_sk
                 VariableType::ChainHash,      // chain_hash
                 VariableType::ShortChannelId, // short_channel_id
@@ -1043,7 +1106,7 @@ impl Operation {
                 VariableType::Amount,         // htlc_maximum_msat
             ],
 
-            Self::BuildAnnouncementSignatures => vec![
+            Self::BuildAnnouncementSignatures { .. } => vec![
                 VariableType::ChannelId,      // channel_id
                 VariableType::Features,       // features
                 VariableType::ChainHash,      // chain_hash
@@ -1055,7 +1118,7 @@ impl Operation {
             ],
             Self::SendMessage => vec![VariableType::Message],
             Self::SendOpenChannel => vec![VariableType::OpenChannelMessage],
-            Self::SendFundingCreated => vec![
+            Self::SendFundingCreated { .. } => vec![
                 VariableType::FundingTransaction, // funding_transaction
                 VariableType::PrivateKey,         // opener_funding_privkey
                 VariableType::PrivateKey,         // opener_htlc_basepoint_privkey
@@ -1106,7 +1169,7 @@ impl Operation {
                 VariableType::Bytes,            // your_last_per_commitment_secret
                 VariableType::Point,            // my_current_per_commitment_point
             ],
-            Self::SendCommitmentSigned => vec![
+            Self::SendCommitmentSigned { .. } => vec![
                 VariableType::ChannelId, // channel_id
             ],
             Self::SendRevokeAndAck => vec![
@@ -1126,7 +1189,7 @@ impl Operation {
                 VariableType::Amount,      // fee_satoshis
                 VariableType::BlockHeight, // locktime
             ],
-            Self::SendClosingSigned => vec![
+            Self::SendClosingSigned { .. } => vec![
                 VariableType::ChannelId, // channel_id
                 VariableType::Bytes,     // local_scriptpubkey
                 VariableType::Bytes,     // remote_scriptpubkey
@@ -1219,13 +1282,13 @@ impl Operation {
             | Self::ExtractAcceptChannel(_)
             | Self::CreateFundingTransaction
             | Self::BuildOpenChannel
-            | Self::BuildChannelAnnouncement
+            | Self::BuildChannelAnnouncement { .. }
             | Self::BuildNodeAnnouncement { .. }
-            | Self::BuildChannelUpdate
-            | Self::BuildAnnouncementSignatures
+            | Self::BuildChannelUpdate { .. }
+            | Self::BuildAnnouncementSignatures { .. }
             | Self::SendMessage
             | Self::SendOpenChannel
-            | Self::SendFundingCreated
+            | Self::SendFundingCreated { .. }
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc { .. }
             | Self::SendUpdateFulfillHtlc
@@ -1233,7 +1296,7 @@ impl Operation {
             | Self::SendUpdateFailMalformedHtlc
             | Self::SendUpdateFee
             | Self::SendChannelReestablish
-            | Self::SendCommitmentSigned
+            | Self::SendCommitmentSigned { .. }
             | Self::SendRevokeAndAck
             | Self::SettleChannel
             | Self::SendShutdown
@@ -1246,7 +1309,7 @@ impl Operation {
             | Self::SendReplyShortChannelIdsEnd
             | Self::SendClosingComplete
             | Self::RecvClosingSig
-            | Self::SendClosingSigned
+            | Self::SendClosingSigned { .. }
             | Self::RecvClosingSigned
             | Self::RecvFundingSigned
             | Self::RecvChannelReady
@@ -1294,15 +1357,15 @@ impl Operation {
             | Self::DerivePerCommitmentSecret
             | Self::ExtractAcceptChannel(_)
             | Self::BuildOpenChannel
-            | Self::BuildChannelAnnouncement
+            | Self::BuildChannelAnnouncement { .. }
             | Self::BuildNodeAnnouncement { .. }
-            | Self::BuildChannelUpdate
-            | Self::BuildAnnouncementSignatures
+            | Self::BuildChannelUpdate { .. }
+            | Self::BuildAnnouncementSignatures { .. }
             | Self::LookupShortChannelId => false,
             Self::CreateFundingTransaction
             | Self::SendMessage
             | Self::SendOpenChannel
-            | Self::SendFundingCreated
+            | Self::SendFundingCreated { .. }
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc { .. }
             | Self::SendUpdateFulfillHtlc
@@ -1310,7 +1373,7 @@ impl Operation {
             | Self::SendUpdateFailMalformedHtlc
             | Self::SendUpdateFee
             | Self::SendChannelReestablish
-            | Self::SendCommitmentSigned
+            | Self::SendCommitmentSigned { .. }
             | Self::SendRevokeAndAck
             | Self::SettleChannel
             | Self::SendShutdown
@@ -1323,7 +1386,7 @@ impl Operation {
             | Self::SendReplyShortChannelIdsEnd
             | Self::SendClosingComplete
             | Self::RecvClosingSig
-            | Self::SendClosingSigned
+            | Self::SendClosingSigned { .. }
             | Self::RecvClosingSigned
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned
@@ -1371,10 +1434,10 @@ impl Operation {
             | Self::DerivePerCommitmentSecret
             | Self::ExtractAcceptChannel(_)
             | Self::BuildOpenChannel
-            | Self::BuildChannelAnnouncement
+            | Self::BuildChannelAnnouncement { .. }
             | Self::BuildNodeAnnouncement { .. }
-            | Self::BuildChannelUpdate
-            | Self::BuildAnnouncementSignatures
+            | Self::BuildChannelUpdate { .. }
+            | Self::BuildAnnouncementSignatures { .. }
             | Self::SendMessage
             | Self::SendOpenChannel
             | Self::SendChannelReady { .. }
@@ -1396,8 +1459,8 @@ impl Operation {
             // the private mempool holds, `BroadcastTransaction` dedups against
             // it, and `LookupShortChannelId` reads chain state.
             Self::CreateFundingTransaction
-            | Self::SendFundingCreated
-            | Self::SendCommitmentSigned
+            | Self::SendFundingCreated { .. }
+            | Self::SendCommitmentSigned { .. }
             | Self::SendRevokeAndAck
             | Self::SettleChannel
             | Self::Reconnect
@@ -1406,7 +1469,7 @@ impl Operation {
             | Self::RecvShutdown
             | Self::SendClosingComplete
             | Self::RecvClosingSig
-            | Self::SendClosingSigned
+            | Self::SendClosingSigned { .. }
             | Self::RecvClosingSigned
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned
@@ -1451,8 +1514,14 @@ impl Operation {
             | Self::LoadChannelType(_)
             | Self::ExtractAcceptChannel(_)
             | Self::BuildNodeAnnouncement { .. }
+            | Self::BuildChannelAnnouncement { .. }
+            | Self::BuildChannelUpdate { .. }
+            | Self::BuildAnnouncementSignatures { .. }
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc { .. }
+            | Self::SendFundingCreated { .. }
+            | Self::SendCommitmentSigned { .. }
+            | Self::SendClosingSigned { .. }
             | Self::SendQueryChannelRange { .. }
             | Self::SendQueryShortChannelIds { .. }
             | Self::LoadChainHash(_)
@@ -1466,12 +1535,8 @@ impl Operation {
             | Self::DerivePerCommitmentSecret
             | Self::CreateFundingTransaction
             | Self::BuildOpenChannel
-            | Self::BuildChannelAnnouncement
-            | Self::BuildChannelUpdate
-            | Self::BuildAnnouncementSignatures
             | Self::SendMessage
             | Self::SendOpenChannel
-            | Self::SendFundingCreated
             | Self::SendUpdateFulfillHtlc
             | Self::SendUpdateFailHtlc
             | Self::SendUpdateFailMalformedHtlc
@@ -1484,9 +1549,7 @@ impl Operation {
             | Self::RecvShutdown
             | Self::SendClosingComplete
             | Self::RecvClosingSig
-            | Self::SendClosingSigned
             | Self::RecvClosingSigned
-            | Self::SendCommitmentSigned
             | Self::SendRevokeAndAck
             | Self::SettleChannel
             | Self::SendShutdown

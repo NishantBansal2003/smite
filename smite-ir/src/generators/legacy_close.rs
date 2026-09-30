@@ -67,7 +67,7 @@ impl Generator for LegacyCloseGenerator {
         );
 
         builder.append(
-            Operation::SendClosingSigned,
+            Operation::SendClosingSigned { malformation: None },
             &[
                 channel.channel_id,
                 local_scriptpubkey,

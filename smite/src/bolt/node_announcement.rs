@@ -1,7 +1,7 @@
 //! BOLT 7 node announcement message.
 
-use super::BoltError;
 use super::wire::WireFormat;
+use super::{BoltError, MalformableField};
 use bitcoin::hashes::{Hash, sha256d};
 use bitcoin::secp256k1::ecdsa::Signature;
 use bitcoin::secp256k1::{self, PublicKey, Secp256k1, SecretKey};
@@ -32,6 +32,16 @@ pub struct NodeAnnouncement {
 }
 
 impl NodeAnnouncement {
+    /// Fields whose encoded bytes may be overwritten before sending: the
+    /// signature is computed from the IR-chosen node key, so no IR parameter can
+    /// make it invalid. See [`MalformableField`].
+    pub const SIGNATURE_FIELD: MalformableField = MalformableField {
+        name: "signature",
+        offset: 2,
+        len: 64,
+    };
+    pub const MALFORMABLE_FIELDS: &'static [MalformableField] = &[Self::SIGNATURE_FIELD];
+
     /// Encodes to wire format (without message type prefix).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -354,5 +364,16 @@ mod tests {
         encoded.extend_from_slice(&[0x42, 0x42]);
         let decoded = NodeAnnouncement::decode(&encoded).unwrap();
         assert_eq!(decoded.extra, vec![0x42, 0x42]);
+    }
+
+    #[test]
+    fn malformable_field_offsets_match_encoding() {
+        let msg = sample_node_announcement(&[]);
+        let encoded = crate::bolt::Message::NodeAnnouncement(msg.clone()).encode();
+        let f = &NodeAnnouncement::SIGNATURE_FIELD;
+        assert_eq!(
+            &encoded[f.offset as usize..(f.offset + f.len) as usize],
+            msg.signature.serialize_compact()
+        );
     }
 }

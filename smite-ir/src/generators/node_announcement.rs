@@ -28,7 +28,11 @@ impl Generator for NodeAnnouncementGenerator {
         }
 
         let msg = builder.append(
-            Operation::BuildNodeAnnouncement { rgb_color, alias },
+            Operation::BuildNodeAnnouncement {
+                rgb_color,
+                alias,
+                malformation: None,
+            },
             &[node_sk, features, timestamp, addresses],
         );
         builder.append(Operation::SendMessage, &[msg]);

@@ -1,8 +1,8 @@
 //! BOLT 7 channel announcement message.
 
-use super::BoltError;
 use super::types::{CHAIN_HASH_SIZE, ShortChannelId};
 use super::wire::WireFormat;
+use super::{BoltError, MalformableField};
 use bitcoin::hashes::{Hash, sha256d};
 use bitcoin::secp256k1::ecdsa::Signature;
 use bitcoin::secp256k1::{self, PublicKey, Secp256k1, SecretKey};
@@ -42,6 +42,36 @@ pub struct ChannelAnnouncement {
 }
 
 impl ChannelAnnouncement {
+    /// Fields whose encoded bytes may be overwritten before sending: all four
+    /// signatures are computed from IR-chosen keys, so no IR parameter can make
+    /// a signature invalid or inconsistent with its key. See [`MalformableField`].
+    pub const NODE_SIGNATURE_1_FIELD: MalformableField = MalformableField {
+        name: "node_signature_1",
+        offset: 2,
+        len: 64,
+    };
+    pub const NODE_SIGNATURE_2_FIELD: MalformableField = MalformableField {
+        name: "node_signature_2",
+        offset: 66,
+        len: 64,
+    };
+    pub const BITCOIN_SIGNATURE_1_FIELD: MalformableField = MalformableField {
+        name: "bitcoin_signature_1",
+        offset: 130,
+        len: 64,
+    };
+    pub const BITCOIN_SIGNATURE_2_FIELD: MalformableField = MalformableField {
+        name: "bitcoin_signature_2",
+        offset: 194,
+        len: 64,
+    };
+    pub const MALFORMABLE_FIELDS: &'static [MalformableField] = &[
+        Self::NODE_SIGNATURE_1_FIELD,
+        Self::NODE_SIGNATURE_2_FIELD,
+        Self::BITCOIN_SIGNATURE_1_FIELD,
+        Self::BITCOIN_SIGNATURE_2_FIELD,
+    ];
+
     /// Encodes to wire format (without message type prefix).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -437,5 +467,34 @@ mod tests {
         encoded.extend_from_slice(&[0x42, 0x42]);
         let decoded = ChannelAnnouncement::decode(&encoded).unwrap();
         assert_eq!(decoded.extra, vec![0x42, 0x42]);
+    }
+
+    #[test]
+    fn malformable_field_offsets_match_encoding() {
+        let msg = sample_channel_announcement(&[]);
+        let encoded = crate::bolt::Message::ChannelAnnouncement(msg.clone()).encode();
+        let field = |name: &str| {
+            let f = ChannelAnnouncement::MALFORMABLE_FIELDS
+                .iter()
+                .find(|f| f.name == name)
+                .expect("field is allowlisted");
+            &encoded[f.offset as usize..(f.offset + f.len) as usize]
+        };
+        assert_eq!(
+            field("node_signature_1"),
+            msg.node_signature_1.serialize_compact()
+        );
+        assert_eq!(
+            field("node_signature_2"),
+            msg.node_signature_2.serialize_compact()
+        );
+        assert_eq!(
+            field("bitcoin_signature_1"),
+            msg.bitcoin_signature_1.serialize_compact()
+        );
+        assert_eq!(
+            field("bitcoin_signature_2"),
+            msg.bitcoin_signature_2.serialize_compact()
+        );
     }
 }

@@ -105,6 +105,7 @@ impl Generator for CommitmentDanceGenerator {
         builder.append(
             Operation::SendUpdateAddHtlc {
                 route_to_self: self.route_to_self,
+                malformation: None,
             },
             &[
                 channel.channel_id,
@@ -126,7 +127,10 @@ impl Generator for CommitmentDanceGenerator {
         // their `commitment_signed` arrives, so the HTLC is irrevocably
         // committed on both sides once this round completes. It revokes
         // commitment 0 and advertises the point of commitment 2.
-        builder.append(Operation::SendCommitmentSigned, &[channel.channel_id]);
+        builder.append(
+            Operation::SendCommitmentSigned { malformation: None },
+            &[channel.channel_id],
+        );
         let commitment_number = builder.append(Operation::LoadCommitmentNumber(0), &[]);
         let per_commitment_secret = builder.append(
             Operation::DerivePerCommitmentSecret,

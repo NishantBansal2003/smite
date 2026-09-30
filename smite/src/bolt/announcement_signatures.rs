@@ -1,8 +1,8 @@
 //! BOLT 7 announcement signatures message.
 
-use super::BoltError;
 use super::types::{ChannelId, ShortChannelId};
 use super::wire::WireFormat;
+use super::{BoltError, MalformableField};
 use bitcoin::secp256k1::ecdsa::Signature;
 
 /// BOLT 7 `announcement_signatures` message (type 259).
@@ -35,6 +35,22 @@ pub struct AnnouncementSignatures {
 }
 
 impl AnnouncementSignatures {
+    /// Fields whose encoded bytes may be overwritten before sending: both
+    /// signatures are computed over the channel-announcement body, so no IR
+    /// parameter can make them invalid. See [`MalformableField`].
+    pub const NODE_SIGNATURE_FIELD: MalformableField = MalformableField {
+        name: "node_signature",
+        offset: 42,
+        len: 64,
+    };
+    pub const BITCOIN_SIGNATURE_FIELD: MalformableField = MalformableField {
+        name: "bitcoin_signature",
+        offset: 106,
+        len: 64,
+    };
+    pub const MALFORMABLE_FIELDS: &'static [MalformableField] =
+        &[Self::NODE_SIGNATURE_FIELD, Self::BITCOIN_SIGNATURE_FIELD];
+
     /// Encodes to wire format (without message type prefix).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -186,6 +202,27 @@ mod tests {
         assert_eq!(
             AnnouncementSignatures::decode(&encoded),
             Err(BoltError::InvalidSignature(bad_sig))
+        );
+    }
+
+    #[test]
+    fn malformable_field_offsets_match_encoding() {
+        let msg = sample_announcement_signatures();
+        let encoded = crate::bolt::Message::AnnouncementSignatures(msg.clone()).encode();
+        let field = |name: &str| {
+            let f = AnnouncementSignatures::MALFORMABLE_FIELDS
+                .iter()
+                .find(|f| f.name == name)
+                .expect("field is allowlisted");
+            &encoded[f.offset as usize..(f.offset + f.len) as usize]
+        };
+        assert_eq!(
+            field("node_signature"),
+            msg.node_signature.serialize_compact()
+        );
+        assert_eq!(
+            field("bitcoin_signature"),
+            msg.bitcoin_signature.serialize_compact()
         );
     }
 }

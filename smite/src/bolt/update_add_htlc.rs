@@ -2,10 +2,10 @@
 
 use crate::onion::PAYMENT_ONION_PACKET_SIZE;
 
-use super::BoltError;
 use super::tlv::TlvStream;
 use super::types::{ChannelId, SHA256_HASH_SIZE};
 use super::wire::WireFormat;
+use super::{BoltError, MalformableField};
 use bitcoin::secp256k1::PublicKey;
 
 /// TLV type for the blinded path.
@@ -42,6 +42,23 @@ pub struct UpdateAddHtlcTlvs {
 }
 
 impl UpdateAddHtlc {
+    /// Fields whose encoded bytes may be overwritten before sending: the onion
+    /// packet is constructed by the executor and always well-formed, so no IR
+    /// parameter can make it invalid. See [`MalformableField`].
+    pub const ONION_ROUTING_PACKET_FIELD: MalformableField = MalformableField {
+        name: "onion_routing_packet",
+        offset: 86,
+        // The 1366-byte onion fits in u16; kept in sync with the source const
+        // by the assertion below.
+        len: 1366,
+    };
+    pub const MALFORMABLE_FIELDS: &'static [MalformableField] = &[Self::ONION_ROUTING_PACKET_FIELD];
+
+    const _ONION_FIELD_LEN_MATCHES: () = assert!(
+        Self::ONION_ROUTING_PACKET_FIELD.len as usize == PAYMENT_ONION_PACKET_SIZE,
+        "onion_routing_packet malformable field length is out of sync with PAYMENT_ONION_PACKET_SIZE",
+    );
+
     /// Encodes to wire format (without message type prefix).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -348,5 +365,16 @@ mod tests {
         let msg = sample_update_add_htlc(Some(tlvs));
         let decoded = UpdateAddHtlc::decode(&msg.encode()).unwrap();
         assert!(decoded.tlvs.blinded_path.is_none());
+    }
+
+    #[test]
+    fn malformable_field_offsets_match_encoding() {
+        let msg = sample_update_add_htlc(None);
+        let encoded = crate::bolt::Message::UpdateAddHtlc(msg.clone()).encode();
+        let f = &UpdateAddHtlc::ONION_ROUTING_PACKET_FIELD;
+        assert_eq!(
+            &encoded[f.offset as usize..(f.offset + f.len) as usize],
+            msg.onion_routing_packet
+        );
     }
 }

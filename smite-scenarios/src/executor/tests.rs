@@ -45,7 +45,7 @@ fn execute_build_channel_announcement() {
     let bitcoin_sk_1 = b.append(Operation::LoadPrivateKey(bitcoin_sk_1_bytes), &[]);
     let bitcoin_sk_2 = b.append(Operation::LoadPrivateKey(bitcoin_sk_2_bytes), &[]);
     let announcement = b.append(
-        Operation::BuildChannelAnnouncement,
+        Operation::BuildChannelAnnouncement { malformation: None },
         &[
             features,
             chain_hash,
@@ -92,7 +92,11 @@ fn execute_build_node_announcement() {
     let timestamp = b.append(Operation::LoadTimestamp(1_700_000_000), &[]);
     let addresses = b.append(Operation::LoadBytes(addresses_bytes.clone()), &[]);
     let announcement = b.append(
-        Operation::BuildNodeAnnouncement { rgb_color, alias },
+        Operation::BuildNodeAnnouncement {
+            rgb_color,
+            alias,
+            malformation: None,
+        },
         &[node_sk, features, timestamp, addresses],
     );
     b.append(Operation::SendMessage, &[announcement]);
@@ -135,7 +139,7 @@ fn execute_build_channel_update() {
     let fee_proportional_millionths = b.append(Operation::LoadForwardingFee(100), &[]);
     let htlc_maximum_msat = b.append(Operation::LoadAmount(99_000_000), &[]);
     let update = b.append(
-        Operation::BuildChannelUpdate,
+        Operation::BuildChannelUpdate { malformation: None },
         &[
             node_sk,
             chain_hash,
@@ -201,7 +205,7 @@ fn execute_build_announcement_signatures() {
         let bitcoin_sk_2 = b.append(Operation::LoadPrivateKey(bitcoin_sk_2_bytes), &[]);
         let bitcoin_key_2 = b.append(Operation::DerivePoint, &[bitcoin_sk_2]);
         let ann_sigs = b.append(
-            Operation::BuildAnnouncementSignatures,
+            Operation::BuildAnnouncementSignatures { malformation: None },
             &[
                 channel_id,
                 features,
@@ -1041,7 +1045,7 @@ fn execute_send_funding_created_after_funding_built_does_not_track_channel() {
         ],
     );
     b.append(
-        Operation::SendFundingCreated,
+        Operation::SendFundingCreated { malformation: None },
         &[
             second_tx,
             funding.opener_privkey,

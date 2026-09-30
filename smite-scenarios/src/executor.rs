@@ -34,7 +34,7 @@ use smite::violation::Violation;
 
 use super::targets::TargetRpc;
 use smite_ir::operation::AcceptChannelField;
-use smite_ir::{Operation, Program, Variable, VariableType};
+use smite_ir::{Malformation, Operation, Program, Variable, VariableType};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -491,27 +491,35 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     Some(Variable::OpenChannelMessage(oc))
                 }
 
-                Operation::BuildChannelAnnouncement => {
+                Operation::BuildChannelAnnouncement { malformation } => {
                     let ca = build_channel_announcement(&variables, &instr.inputs);
-                    let encoded = Message::ChannelAnnouncement(ca).encode();
+                    let mut encoded = Message::ChannelAnnouncement(ca).encode();
+                    apply_malformation(&mut encoded, malformation.as_ref());
                     Some(Variable::Message(encoded))
                 }
 
-                Operation::BuildNodeAnnouncement { rgb_color, alias } => {
+                Operation::BuildNodeAnnouncement {
+                    rgb_color,
+                    alias,
+                    malformation,
+                } => {
                     let na = build_node_announcement(&variables, &instr.inputs, *rgb_color, *alias);
-                    let encoded = Message::NodeAnnouncement(na).encode();
+                    let mut encoded = Message::NodeAnnouncement(na).encode();
+                    apply_malformation(&mut encoded, malformation.as_ref());
                     Some(Variable::Message(encoded))
                 }
 
-                Operation::BuildChannelUpdate => {
+                Operation::BuildChannelUpdate { malformation } => {
                     let cu = build_channel_update(&variables, &instr.inputs);
-                    let encoded = Message::ChannelUpdate(cu).encode();
+                    let mut encoded = Message::ChannelUpdate(cu).encode();
+                    apply_malformation(&mut encoded, malformation.as_ref());
                     Some(Variable::Message(encoded))
                 }
 
-                Operation::BuildAnnouncementSignatures => {
+                Operation::BuildAnnouncementSignatures { malformation } => {
                     let ann_sigs = build_announcement_signatures(&variables, &instr.inputs);
-                    let encoded = Message::AnnouncementSignatures(ann_sigs).encode();
+                    let mut encoded = Message::AnnouncementSignatures(ann_sigs).encode();
+                    apply_malformation(&mut encoded, malformation.as_ref());
                     Some(Variable::Message(encoded))
                 }
 
@@ -551,15 +559,15 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     Some(Variable::SentOpenChannel)
                 }
 
-                Operation::SendFundingCreated => {
-                    let fc = build_funding_created(
+                Operation::SendFundingCreated { malformation } => {
+                    let encoded = build_funding_created(
                         &variables,
                         &instr.inputs,
                         &mut self.channel_states,
                         &mut self.negotiations,
                         &self.mined_txids,
+                        malformation.as_ref(),
                     )?;
-                    let encoded = Message::FundingCreated(fc).encode();
                     log::debug!(
                         "[{:?}] SendFundingCreated: {} bytes",
                         start.elapsed(),
@@ -588,7 +596,10 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     None
                 }
 
-                Operation::SendUpdateAddHtlc { route_to_self } => {
+                Operation::SendUpdateAddHtlc {
+                    route_to_self,
+                    malformation,
+                } => {
                     let add = build_update_add_htlc(
                         &variables,
                         &instr.inputs,
@@ -596,7 +607,11 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &self.context,
                         &mut self.channel_states,
                     );
-                    let encoded = Message::UpdateAddHtlc(add).encode();
+                    // A malformed onion still rides a well-formed `update_add_htlc`,
+                    // so the HTLC is added as normal and the target fails it back
+                    // as malformed; only the wire bytes are overwritten.
+                    let mut encoded = Message::UpdateAddHtlc(add).encode();
+                    apply_malformation(&mut encoded, malformation.as_ref());
                     log::debug!(
                         "[{:?}] SendUpdateAddHtlc: {} bytes",
                         start.elapsed(),
@@ -663,17 +678,34 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     None
                 }
 
-                Operation::SendCommitmentSigned => {
-                    let cs = build_commitment_signed(
-                        &variables,
-                        &instr.inputs,
-                        &mut self.conn,
-                        &mut self.channel_states,
-                        &mut self.revealed_pubkeys,
-                        &self.closed_channels,
-                        &mut self.gossip,
-                    )?;
-                    let encoded = Message::CommitmentSigned(cs).encode();
+                Operation::SendCommitmentSigned { malformation } => {
+                    let encoded = if let Some(m) = malformation {
+                        // A malformed signature will be rejected, so the target's
+                        // commitment does not advance; leave ours untouched too
+                        // and send a throwaway message carrying the bad bytes.
+                        let channel_id = resolve_channel_id(&variables, instr.inputs[0]);
+                        let cs = CommitmentSigned {
+                            channel_id,
+                            signature: Signature::from_compact(&[0u8; 64])
+                                .expect("zero bytes parse as a signature"),
+                            htlc_signatures: Vec::new(),
+                            tlvs: CommitmentSignedTlvs::default(),
+                        };
+                        let mut encoded = Message::CommitmentSigned(cs).encode();
+                        m.apply(&mut encoded);
+                        encoded
+                    } else {
+                        let cs = build_commitment_signed(
+                            &variables,
+                            &instr.inputs,
+                            &mut self.conn,
+                            &mut self.channel_states,
+                            &mut self.revealed_pubkeys,
+                            &self.closed_channels,
+                            &mut self.gossip,
+                        )?;
+                        Message::CommitmentSigned(cs).encode()
+                    };
                     log::debug!(
                         "[{:?}] SendCommitmentSigned: {} bytes",
                         start.elapsed(),
@@ -985,9 +1017,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     None
                 }
 
-                Operation::SendClosingSigned => {
+                Operation::SendClosingSigned { malformation } => {
                     let cs = build_closing_signed(&variables, &instr.inputs, &self.channel_states);
-                    let encoded = Message::ClosingSigned(cs).encode();
+                    // `closing_signed` mutates no channel state, so a malformed
+                    // signature only overwrites the wire bytes.
+                    let mut encoded = Message::ClosingSigned(cs).encode();
+                    apply_malformation(&mut encoded, malformation.as_ref());
                     log::debug!(
                         "[{:?}] SendClosingSigned: {} bytes",
                         start.elapsed(),
@@ -1232,6 +1267,13 @@ fn create_funding_transaction(
     Ok(funding)
 }
 
+/// Applies `malformation` (if any) to already-encoded message bytes in place,
+/// overwriting a field that no IR parameter can reach. Returns whether the
+/// bytes changed.
+fn apply_malformation(encoded: &mut [u8], malformation: Option<&Malformation>) -> bool {
+    malformation.is_some_and(|m| m.apply(encoded))
+}
+
 /// Builds an `OpenChannel` from 20 input variables (wire order).
 fn build_open_channel(variables: &[Option<Variable>], inputs: &[usize]) -> OpenChannel {
     OpenChannel {
@@ -1264,15 +1306,23 @@ fn build_open_channel(variables: &[Option<Variable>], inputs: &[usize]) -> OpenC
     }
 }
 
-/// Builds a `funding_created` message from 4 input variables.
+/// Builds and encodes a `funding_created` message from 4 input variables.
 ///
 /// Channel parameters are read from the negotiated `open_channel` and
 /// `accept_channel` messages recorded in `negotiations`, ensuring the
 /// commitment is built from the negotiated values. `mined_txids` is used to
 /// determine whether the funding transaction has already been mined.
 ///
-/// If the negotiation for `temporary_channel_id` is incomplete, emits a
-/// `funding_created` with the derived outpoint and an all-zero signature.
+/// `malformation` overwrites one allowlisted field (the derived outpoint or the
+/// computed signature) before the commitment is built, so `channel_states`
+/// describes the message that actually goes on the wire. A signature
+/// malformation may produce bytes that no longer decode; those go out as-is and
+/// the channel is still recorded from the negotiated parameters with the
+/// signature flagged invalid.
+///
+/// If the negotiation for `temporary_channel_id` is incomplete, emits the
+/// unsigned message with any malformation applied and leaves `channel_states`
+/// untouched.
 #[allow(clippy::too_many_lines)]
 fn build_funding_created(
     variables: &[Option<Variable>],
@@ -1280,41 +1330,59 @@ fn build_funding_created(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     negotiations: &mut HashMap<TemporaryChannelId, PendingChannel>,
     mined_txids: &HashSet<Txid>,
-) -> Result<FundingCreated, ExecuteError> {
+    malformation: Option<&Malformation>,
+) -> Result<Vec<u8>, ExecuteError> {
     let funding_tx = resolve_funding_transaction(variables, inputs[0]);
     let opener_funding_privkey_bytes = resolve_private_key(variables, inputs[1]);
     let opener_htlc_basepoint_privkey_bytes = resolve_private_key(variables, inputs[2]);
     let temporary_channel_id = resolve_channel_id(variables, inputs[3]);
 
-    let funding_outpoint = OutPoint {
+    let resolved_outpoint = OutPoint {
         txid: funding_tx.tx.compute_txid(),
         vout: funding_tx.vout,
     };
-    let funding_output_index = u16::try_from(funding_outpoint.vout)
-        .expect("funding output index of a funding tx must fit in u16");
+
+    // Malform the message before building the commitment, so the commitment we
+    // sign and the `channel_id` we track are both derived from the outpoint the
+    // target sees.
+    let mut fc = FundingCreated {
+        temporary_channel_id,
+        funding_txid: resolved_outpoint.txid,
+        funding_output_index: u16::try_from(resolved_outpoint.vout)
+            .expect("funding output index of a funding tx must fit in u16"),
+        signature: Signature::from_compact(&[0u8; 64]).expect("zero bytes parse as a signature"),
+    };
+    let mut encoded = Message::FundingCreated(fc.clone()).encode();
+    if apply_malformation(&mut encoded, malformation)
+        && let Ok(Message::FundingCreated(malformed)) = Message::decode(&encoded)
+    {
+        fc = malformed;
+    }
 
     // Without both the recorded `open_channel` and the peer's `accept_channel`
-    // we cannot build the commitment to sign, so fall back to an unsigned
-    // `funding_created` and leave `channel_states` untouched.
+    // we cannot build the commitment to sign, so fall back to the unsigned
+    // message with any malformation applied and leave `channel_states` untouched.
     let Some(pending) = negotiations.get(&temporary_channel_id) else {
-        return Ok(FundingCreated {
-            temporary_channel_id,
-            funding_txid: funding_outpoint.txid,
-            funding_output_index,
-            signature: Signature::from_compact(&[0u8; 64])
-                .expect("zero bytes parse as a signature"),
-        });
+        return Ok(encoded);
     };
     let open_channel = &pending.open_channel;
     let Some(accept_channel) = pending.accept_channel.as_ref() else {
-        return Ok(FundingCreated {
-            temporary_channel_id,
-            funding_txid: funding_outpoint.txid,
-            funding_output_index,
-            signature: Signature::from_compact(&[0u8; 64])
-                .expect("zero bytes parse as a signature"),
-        });
+        return Ok(encoded);
     };
+
+    // Resolve what the target will derive from the message on the wire.
+    //
+    // Malforming `funding_txid` or `funding_output_index` repoints the outpoint,
+    // so it no longer belongs to the resolved funding transaction. A signature
+    // malformation is identified by its targeted field, since overwriting the
+    // all-zero placeholder with zeros leaves the bytes unchanged.
+    let advertised_outpoint = OutPoint {
+        txid: fc.funding_txid,
+        vout: u32::from(fc.funding_output_index),
+    };
+    let is_outpoint_malformed = advertised_outpoint != resolved_outpoint;
+    let is_signature_malformed =
+        malformation.is_some_and(|m| m.offset == FundingCreated::SIGNATURE_FIELD.offset);
 
     let opener_funding_privkey =
         SecretKey::from_slice(&opener_funding_privkey_bytes).expect("valid private key");
@@ -1340,7 +1408,7 @@ fn build_funding_created(
         to_self_delay: accept_channel.to_self_delay,
     };
     let config = ChannelConfig {
-        funding_outpoint,
+        funding_outpoint: advertised_outpoint,
         funding_satoshis: open_channel.funding_satoshis,
         channel_type: Features::from(open_channel.tlvs.channel_type.clone().unwrap_or_default()),
         opener,
@@ -1359,8 +1427,18 @@ fn build_funding_created(
         funding_privkey: opener_funding_privkey,
         htlc_basepoint_privkey: opener_htlc_basepoint_privkey,
     };
-    let (signature, htlc_signature) = config.sign_counterparty_commitment(&commitments, &holder);
-    assert_eq!(htlc_signature, Vec::<Signature>::new()); // There are no HTLCs in the initial commitment transaction.
+
+    // Sign unless the malformation targeted the signature itself, in which case
+    // the malformed bytes already in `encoded` are what goes on the wire.
+    // Re-encoding from the decoded message keeps any outpoint malformation while
+    // replacing the all-zero placeholder with the real signature.
+    if !is_signature_malformed {
+        let (signature, htlc_signature) =
+            config.sign_counterparty_commitment(&commitments, &holder);
+        assert_eq!(htlc_signature, Vec::<Signature>::new()); // No HTLCs in the initial commitment.
+        fc.signature = signature;
+        encoded = Message::FundingCreated(fc).encode();
+    }
 
     // Only track a new channel when this negotiation has not built a
     // `funding_created` yet. If it has, we are likely resending one for the
@@ -1373,21 +1451,27 @@ fn build_funding_created(
     if !pending.funding_built {
         let channel_id = ChannelId::v1_from_funding_outpoint(config.funding_outpoint);
 
-        // Check whether the funding outpoint is valid and contains the
-        // negotiated amount and funding script. If not, there is a good chance
-        // the target will neither complete the funding flow nor send an error
-        // message.
-        let is_funding_outpoint_valid = funding_tx.matches_funding_output(
-            &open_channel.funding_pubkey,
-            &accept_channel.funding_pubkey,
-            open_channel.funding_satoshis,
-        );
-        // TODO: Once we support sending malformed signatures, update this state
-        // when constructing one so that the peer's acceptance can be detected
-        // as a violation.
+        // Record how faithful the sent message is, so the tracked channel
+        // reflects what the target received.
+        //
+        // The outpoint is valid only if it survived malformation and the
+        // resolved transaction pays the negotiated amount to the negotiated
+        // funding script; otherwise the target may neither complete the funding
+        // flow nor send an error.
+        //
+        // The signature is invalid if it was malformed or was computed with a
+        // funding key the peer was never told about.
+        let is_funding_outpoint_valid = !is_outpoint_malformed
+            && funding_tx.matches_funding_output(
+                &open_channel.funding_pubkey,
+                &accept_channel.funding_pubkey,
+                open_channel.funding_satoshis,
+            );
+        let was_funding_mined_prematurely = mined_txids.contains(&config.funding_outpoint.txid);
         let opener_funding_pubkey =
             PublicKey::from_secret_key(&Secp256k1::new(), &opener_funding_privkey);
-        let sent_invalid_signature = opener_funding_pubkey != open_channel.funding_pubkey;
+        let sent_invalid_signature =
+            is_signature_malformed || opener_funding_pubkey != open_channel.funding_pubkey;
 
         // A channel the target may have forgotten across a reconnect is
         // replaced, as this `funding_created` may open it afresh.
@@ -1402,7 +1486,7 @@ fn build_funding_created(
                     holder,
                     commitments,
                     is_funding_outpoint_valid,
-                    mined_txids.contains(&funding_outpoint.txid),
+                    was_funding_mined_prematurely,
                     sent_invalid_signature,
                 ),
             );
@@ -1417,12 +1501,7 @@ fn build_funding_created(
         pending.funding_built = true;
     }
 
-    Ok(FundingCreated {
-        temporary_channel_id,
-        funding_txid: funding_outpoint.txid,
-        funding_output_index,
-        signature,
-    })
+    Ok(encoded)
 }
 
 /// Builds a `ChannelReady` from 3 input variables (wire order).

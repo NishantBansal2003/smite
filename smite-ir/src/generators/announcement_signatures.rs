@@ -40,7 +40,7 @@ impl Generator for AnnouncementSignaturesGenerator {
         let target_node_id = builder.append(Operation::LoadTargetPubkeyFromContext, &[]);
 
         let msg = builder.append(
-            Operation::BuildAnnouncementSignatures,
+            Operation::BuildAnnouncementSignatures { malformation: None },
             &[
                 channel.channel_id,
                 features,

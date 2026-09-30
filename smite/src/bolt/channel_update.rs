@@ -4,9 +4,9 @@ use bitcoin::hashes::{Hash, sha256d};
 use bitcoin::secp256k1::ecdsa::Signature;
 use bitcoin::secp256k1::{self, PublicKey, Secp256k1, SecretKey};
 
-use super::BoltError;
 use super::types::{CHAIN_HASH_SIZE, ShortChannelId};
 use super::wire::WireFormat;
+use super::{BoltError, MalformableField};
 
 /// BOLT 7 `channel_update` message (type 258).
 ///
@@ -65,6 +65,16 @@ pub struct ChannelUpdate {
 }
 
 impl ChannelUpdate {
+    /// Fields whose encoded bytes may be overwritten before sending: the
+    /// signature is computed from the IR-chosen key, so no IR parameter can make
+    /// it invalid. See [`MalformableField`].
+    pub const SIGNATURE_FIELD: MalformableField = MalformableField {
+        name: "signature",
+        offset: 2,
+        len: 64,
+    };
+    pub const MALFORMABLE_FIELDS: &'static [MalformableField] = &[Self::SIGNATURE_FIELD];
+
     /// Encodes to wire format (without message type prefix).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -314,5 +324,16 @@ mod tests {
         let decoded = ChannelUpdate::decode(&msg.encode()).unwrap();
         assert_eq!(decoded.message_flags, 0xff);
         assert_eq!(decoded.channel_flags, 0xff);
+    }
+
+    #[test]
+    fn malformable_field_offsets_match_encoding() {
+        let (msg, _pk) = sample(&[]);
+        let encoded = crate::bolt::Message::ChannelUpdate(msg.clone()).encode();
+        let f = &ChannelUpdate::SIGNATURE_FIELD;
+        assert_eq!(
+            &encoded[f.offset as usize..(f.offset + f.len) as usize],
+            msg.signature.serialize_compact()
+        );
     }
 }

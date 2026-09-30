@@ -122,7 +122,7 @@ pub fn append_funding_flow(builder: &mut ProgramBuilder, rng: &mut impl Rng) -> 
 
     // Build and send funding_created.
     let sent_funding_created = builder.append(
-        Operation::SendFundingCreated,
+        Operation::SendFundingCreated { malformation: None },
         &[
             funding_transaction,
             funding_privkey,

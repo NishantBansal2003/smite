@@ -284,7 +284,7 @@ pub fn send_funding_created_with(
     );
     let temporary_channel_id = b.append(Operation::LoadChannelId([0xbb; 32]), &[]);
     let sent = b.append(
-        Operation::SendFundingCreated,
+        Operation::SendFundingCreated { malformation: None },
         &[
             tx.tx,
             signing_privkey,
@@ -343,7 +343,7 @@ pub fn send_channel_announcement(b: &mut ProgramBuilder, scid: usize) {
     let bitcoin_sk_1 = b.append(Operation::LoadPrivateKey([0x33; 32]), &[]);
     let bitcoin_sk_2 = b.append(Operation::LoadPrivateKey([0x44; 32]), &[]);
     let announcement = b.append(
-        Operation::BuildChannelAnnouncement,
+        Operation::BuildChannelAnnouncement { malformation: None },
         &[
             features,
             chain_hash,

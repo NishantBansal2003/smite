@@ -1,9 +1,9 @@
 //! BOLT 2 `closing_signed` message.
 
-use super::BoltError;
 use super::tlv::TlvStream;
 use super::types::ChannelId;
 use super::wire::WireFormat;
+use super::{BoltError, MalformableField};
 use bitcoin::secp256k1::ecdsa::Signature;
 
 /// TLV type for the fee range the sender accepts.
@@ -39,6 +39,16 @@ pub struct ClosingSignedTlvs {
 }
 
 impl ClosingSigned {
+    /// Fields whose encoded bytes may be overwritten before sending: the
+    /// signature is computed over the mutual-close transaction, so it is not
+    /// reachable through an IR parameter. See [`MalformableField`].
+    pub const SIGNATURE_FIELD: MalformableField = MalformableField {
+        name: "signature",
+        offset: 42,
+        len: 64,
+    };
+    pub const MALFORMABLE_FIELDS: &'static [MalformableField] = &[Self::SIGNATURE_FIELD];
+
     /// Encodes to wire format (without message type prefix).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -164,6 +174,17 @@ mod tests {
                 expected: 8,
                 actual: 0,
             })
+        );
+    }
+
+    #[test]
+    fn malformable_field_offsets_match_encoding() {
+        let msg = sample_closing_signed(None);
+        let encoded = crate::bolt::Message::ClosingSigned(msg.clone()).encode();
+        let f = &ClosingSigned::SIGNATURE_FIELD;
+        assert_eq!(
+            &encoded[f.offset as usize..(f.offset + f.len) as usize],
+            msg.signature.serialize_compact()
         );
     }
 }
