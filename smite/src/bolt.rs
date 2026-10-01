@@ -352,6 +352,7 @@ impl MessageType {
             Self::NODE_ANNOUNCEMENT => NodeAnnouncement::MALFORMABLE_FIELDS,
             Self::CHANNEL_UPDATE => ChannelUpdate::MALFORMABLE_FIELDS,
             Self::ANNOUNCEMENT_SIGNATURES => AnnouncementSignatures::MALFORMABLE_FIELDS,
+            Self::CHANNEL_REESTABLISH => ChannelReestablish::MALFORMABLE_FIELDS,
             _ => unreachable!("no malformable field table for message type {self}"),
         }
     }

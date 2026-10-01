@@ -70,6 +70,17 @@ pub const RECV_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// reconfiguring or patching CLN to poll more frequently.
 pub const RECV_CHANNEL_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Timeout for the waits inside [`settle_channel`], where the counterparty may
+/// resolve or relay an HTLC back to us.
+///
+/// Longer than [`RECV_IDLE_TIMEOUT`] because a target may hold an HTLC behind a
+/// forwarding delay before relaying it: ldk-node forwards a `route_to_self` HTLC
+/// only after its background processor's initial ~2s batch delay. Like
+/// [`RECV_CHANNEL_READY_TIMEOUT`], this only costs its full duration when nothing
+/// arrives; a target that resolves promptly returns well before it, so fuzzing
+/// throughput is unaffected in the common case.
+pub const SETTLE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Abstraction over bitcoin-cli operations, allowing mock implementations in tests.
 pub trait BitcoinRpc {
     /// Mines the given number of blocks, including any transactions in the
@@ -764,9 +775,13 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     None
                 }
 
-                Operation::SendChannelReestablish => {
-                    let re = build_channel_reestablish(&variables, &instr.inputs);
-                    let encoded = Message::ChannelReestablish(re).encode();
+                Operation::SendChannelReestablish { malformation } => {
+                    let re =
+                        build_channel_reestablish(&variables, &instr.inputs, &self.channel_states);
+                    // `your_last_per_commitment_secret` is filled correctly from
+                    // tracked state; a malformation overwrites it on the wire.
+                    let mut encoded = Message::ChannelReestablish(re).encode();
+                    apply_malformation(&mut encoded, malformation.as_ref());
                     log::debug!(
                         "[{:?}] SendChannelReestablish: {} bytes",
                         start.elapsed(),
@@ -1809,6 +1824,7 @@ fn build_commitment_signed(
         closed_channels,
         gossip,
         channel_id,
+        RECV_IDLE_TIMEOUT,
     )?;
 
     let Some(state) = channel_states.get_mut(&channel_id) else {
@@ -1904,6 +1920,7 @@ fn build_revoke_and_ack(
         closed_channels,
         gossip,
         channel_id,
+        RECV_IDLE_TIMEOUT,
     )?;
 
     if let Some(state) = channel_states.get_mut(&channel_id) {
@@ -2076,6 +2093,7 @@ fn settle_channel(
                     closed_channels,
                     gossip,
                     channel_id,
+                    SETTLE_RESOLUTION_TIMEOUT,
                 )?;
             }
             SettleStep::AwaitCommitmentSigned => {
@@ -2086,6 +2104,7 @@ fn settle_channel(
                     closed_channels,
                     gossip,
                     channel_id,
+                    SETTLE_RESOLUTION_TIMEOUT,
                 )?;
             }
             SettleStep::AwaitResolution => {
@@ -2095,7 +2114,7 @@ fn settle_channel(
                     revealed_pubkeys,
                     closed_channels,
                     gossip,
-                    RECV_IDLE_TIMEOUT,
+                    SETTLE_RESOLUTION_TIMEOUT,
                 )?;
             }
             SettleStep::Done => return Ok(()),
@@ -2176,30 +2195,34 @@ fn reconnect(
     Ok(())
 }
 
-/// Builds a `ChannelReestablish` from 5 input variables (wire order).
+/// Builds a `ChannelReestablish` from 4 input variables (wire order).
 ///
-/// Every field is an input rather than being derived from the channel state,
-/// so a program can claim any position in the commitment dance, including ones
-/// the state never reached.
+/// The commitment numbers and `my_current_per_commitment_point` are inputs, so
+/// a program can still claim any position in the commitment dance, including
+/// ones the state never reached.
 ///
-/// `your_last_per_commitment_secret` is the first 32 bytes of input 3,
-/// zero-padded, so it can be all zeroes as BOLT 2 requires before any
-/// revocation, which no private key can be.
+/// `your_last_per_commitment_secret` is not an input: it is filled with the last
+/// per-commitment secret the counterparty revealed for `channel_id` (all zeroes
+/// before any, as BOLT 2 requires), which is the only value its data-loss
+/// protection accepts and is known only at runtime. An invalid secret is reached
+/// through the operation's malformation instead.
 fn build_channel_reestablish(
     variables: &[Option<Variable>],
     inputs: &[usize],
+    channel_states: &HashMap<ChannelId, ChannelState>,
 ) -> ChannelReestablish {
-    let mut your_last_per_commitment_secret = [0u8; 32];
-    let secret = resolve_bytes(variables, inputs[3]);
-    let len = secret.len().min(your_last_per_commitment_secret.len());
-    your_last_per_commitment_secret[..len].copy_from_slice(&secret[..len]);
+    let channel_id = resolve_channel_id(variables, inputs[0]);
+    let your_last_per_commitment_secret = channel_states
+        .get(&channel_id)
+        .and_then(|state| state.counterparty_last_revealed_secret)
+        .unwrap_or([0u8; 32]);
 
     ChannelReestablish {
-        channel_id: resolve_channel_id(variables, inputs[0]),
+        channel_id,
         next_commitment_number: resolve_commitment_number(variables, inputs[1]),
         next_revocation_number: resolve_commitment_number(variables, inputs[2]),
         your_last_per_commitment_secret,
-        my_current_per_commitment_point: resolve_pubkey(variables, inputs[4]),
+        my_current_per_commitment_point: resolve_pubkey(variables, inputs[3]),
         tlvs: ChannelReestablishTlvs::default(),
     }
 }
@@ -2942,6 +2965,7 @@ fn drain_until_counterparty_per_commitment_point(
     closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
     channel_id: ChannelId,
+    timeout: Duration,
 ) -> Result<(), ExecuteError> {
     // Loop while the counterparty still owes us a point, yielding whether the
     // one owed is their first. The borrow ends with the condition, leaving the
@@ -2968,7 +2992,7 @@ fn drain_until_counterparty_per_commitment_point(
                 revealed_pubkeys,
                 closed_channels,
                 gossip,
-                RECV_IDLE_TIMEOUT,
+                timeout,
             )?;
         }
     }
@@ -3019,6 +3043,7 @@ fn drain_until_counterparty_commitment_signed(
     closed_channels: &HashSet<ChannelId>,
     gossip: &mut GossipState,
     channel_id: ChannelId,
+    timeout: Duration,
 ) -> Result<(), ExecuteError> {
     while channel_states
         .get(&channel_id)
@@ -3030,7 +3055,7 @@ fn drain_until_counterparty_commitment_signed(
             revealed_pubkeys,
             closed_channels,
             gossip,
-            RECV_IDLE_TIMEOUT,
+            timeout,
         )?;
     }
 
@@ -3571,6 +3596,10 @@ fn record_recv_revoke_and_ack(
         .ok_or(Violation::UnknownChannel(revoke_and_ack.channel_id))?;
     *state.next_counterparty_per_commitment_point_mut() =
         Some(revoke_and_ack.next_per_commitment_point);
+    // Remember the revealed secret so a later `channel_reestablish` can echo it
+    // as `your_last_per_commitment_secret`; its correct value is only known now,
+    // at runtime.
+    state.counterparty_last_revealed_secret = Some(revoke_and_ack.per_commitment_secret);
     let counterparty_side = state.holder.side.other();
     state.revoke_htlc_updates(counterparty_side);
 

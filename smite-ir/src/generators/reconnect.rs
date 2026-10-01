@@ -1,7 +1,6 @@
 //! Generator for the reconnection flow of an established channel.
 
 use rand::Rng;
-use smite::bolt::PER_COMMITMENT_SECRET_SIZE;
 
 use super::Generator;
 use super::funding_flow::append_funding_flow;
@@ -40,20 +39,17 @@ impl Generator for ReconnectGenerator {
         let next_revocation_number =
             builder.append(Operation::LoadCommitmentNumber(NEXT_REVOCATION_NUMBER), &[]);
 
-        // All zeroes, as BOLT 2 requires while no revocation was received.
-        let your_last_per_commitment_secret = builder.append(
-            Operation::LoadBytes(vec![0; PER_COMMITMENT_SECRET_SIZE]),
-            &[],
-        );
+        // `your_last_per_commitment_secret` is filled by the executor from the
+        // last secret the counterparty revealed (all zeroes here, as none has
+        // been), so it is not an input.
         let my_current_per_commitment_point = builder.generate_fresh(VariableType::Point, rng);
 
         builder.append(
-            Operation::SendChannelReestablish,
+            Operation::SendChannelReestablish { malformation: None },
             &[
                 channel.channel_id,
                 next_commitment_number,
                 next_revocation_number,
-                your_last_per_commitment_secret,
                 my_current_per_commitment_point,
             ],
         );

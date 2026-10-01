@@ -330,15 +330,20 @@ pub enum Operation {
     SendUpdateFee,
     /// Build and send a `channel_reestablish` message (BOLT 2, type 136).
     ///
-    /// Inputs (5):
+    /// `your_last_per_commitment_secret` is not an input: the executor fills it
+    /// with the last secret the counterparty revealed (all zeroes before any),
+    /// which is the only correct value and is known only at runtime. Use
+    /// `malformation` to put an invalid secret on the wire.
+    ///
+    /// Inputs (4):
     ///   0: `channel_id` (`ChannelId`)
     ///   1: `next_commitment_number` (`CommitmentNumber`)
     ///   2: `next_revocation_number` (`CommitmentNumber`)
-    ///   3: `your_last_per_commitment_secret` (`Bytes`) -- sent as its first
-    ///      32 bytes, zero-padded, so the all-zero secret BOLT 2 requires
-    ///      before any revocation is reachable
-    ///   4: `my_current_per_commitment_point` (`Point`)
-    SendChannelReestablish,
+    ///   3: `my_current_per_commitment_point` (`Point`)
+    SendChannelReestablish {
+        /// [`Malformation`] to overwrite the filled `your_last_per_commitment_secret`.
+        malformation: Option<Malformation>,
+    },
     /// Drop the connection to the target and dial it again, performing the
     /// BOLT 1 `init` exchange the new connection requires.
     ///
@@ -887,7 +892,11 @@ impl fmt::Display for Operation {
             Self::SendUpdateFailHtlc => write!(f, "SendUpdateFailHtlc"),
             Self::SendUpdateFailMalformedHtlc => write!(f, "SendUpdateFailMalformedHtlc"),
             Self::SendUpdateFee => write!(f, "SendUpdateFee"),
-            Self::SendChannelReestablish => write!(f, "SendChannelReestablish"),
+            Self::SendChannelReestablish { malformation } => write!(
+                f,
+                "SendChannelReestablish{{{}}}",
+                format_malformation(malformation.as_ref())
+            ),
             Self::Reconnect => write!(f, "Reconnect()"),
             Self::SendCommitmentSigned { .. } => write!(f, "SendCommitmentSigned"),
             Self::SendRevokeAndAck => write!(f, "SendRevokeAndAck"),
@@ -982,7 +991,7 @@ impl Operation {
             | Self::SendUpdateFailHtlc
             | Self::SendUpdateFailMalformedHtlc
             | Self::SendUpdateFee
-            | Self::SendChannelReestablish
+            | Self::SendChannelReestablish { .. }
             | Self::Reconnect
             | Self::SendClosingComplete
             | Self::RecvClosingSig
@@ -1162,11 +1171,10 @@ impl Operation {
                 VariableType::ChannelId,    // channel_id
                 VariableType::FeeratePerKw, // feerate_per_kw
             ],
-            Self::SendChannelReestablish => vec![
+            Self::SendChannelReestablish { .. } => vec![
                 VariableType::ChannelId,        // channel_id
                 VariableType::CommitmentNumber, // next_commitment_number
                 VariableType::CommitmentNumber, // next_revocation_number
-                VariableType::Bytes,            // your_last_per_commitment_secret
                 VariableType::Point,            // my_current_per_commitment_point
             ],
             Self::SendCommitmentSigned { .. } => vec![
@@ -1295,7 +1303,7 @@ impl Operation {
             | Self::SendUpdateFailHtlc
             | Self::SendUpdateFailMalformedHtlc
             | Self::SendUpdateFee
-            | Self::SendChannelReestablish
+            | Self::SendChannelReestablish { .. }
             | Self::SendCommitmentSigned { .. }
             | Self::SendRevokeAndAck
             | Self::SettleChannel
@@ -1372,7 +1380,7 @@ impl Operation {
             | Self::SendUpdateFailHtlc
             | Self::SendUpdateFailMalformedHtlc
             | Self::SendUpdateFee
-            | Self::SendChannelReestablish
+            | Self::SendChannelReestablish { .. }
             | Self::SendCommitmentSigned { .. }
             | Self::SendRevokeAndAck
             | Self::SettleChannel
@@ -1446,7 +1454,7 @@ impl Operation {
             | Self::SendUpdateFailHtlc
             | Self::SendUpdateFailMalformedHtlc
             | Self::SendUpdateFee
-            | Self::SendChannelReestablish
+            | Self::SendChannelReestablish { .. }
             | Self::SendGossipTimestampFilter
             | Self::SendReplyChannelRange
             | Self::SendReplyShortChannelIdsEnd
@@ -1522,6 +1530,7 @@ impl Operation {
             | Self::SendFundingCreated { .. }
             | Self::SendCommitmentSigned { .. }
             | Self::SendClosingSigned { .. }
+            | Self::SendChannelReestablish { .. }
             | Self::SendQueryChannelRange { .. }
             | Self::SendQueryShortChannelIds { .. }
             | Self::LoadChainHash(_)
@@ -1541,7 +1550,6 @@ impl Operation {
             | Self::SendUpdateFailHtlc
             | Self::SendUpdateFailMalformedHtlc
             | Self::SendUpdateFee
-            | Self::SendChannelReestablish
             | Self::Reconnect
             | Self::SendGossipTimestampFilter
             | Self::SendReplyChannelRange

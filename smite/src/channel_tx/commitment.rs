@@ -362,6 +362,13 @@ pub struct ChannelState {
     /// it buffered our messages until its channel became active. It then
     /// takes the `revoke_and_ack` as revoking the commitment it just signed.
     pub unowed_revocation_point: Option<PublicKey>,
+    /// The last `per_commitment_secret` the counterparty revealed to us in a
+    /// `revoke_and_ack`, or `None` if it has revealed none. A
+    /// `channel_reestablish` we send echoes it as `your_last_per_commitment_secret`
+    /// (all zeroes when `None`), which BOLT 2 data-loss protection requires:
+    /// the correct value is only known at runtime, so no IR parameter can
+    /// supply it.
+    pub counterparty_last_revealed_secret: Option<[u8; 32]>,
 }
 
 impl Side {
@@ -409,6 +416,7 @@ impl ChannelState {
             counterparty_scid_alias: None,
             alternative_holder_points: Vec::new(),
             unowed_revocation_point: None,
+            counterparty_last_revealed_secret: None,
         }
     }
 

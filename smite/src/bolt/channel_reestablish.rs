@@ -1,9 +1,9 @@
 //! BOLT 2 `channel_reestablish` message.
 
-use super::BoltError;
 use super::tlv::TlvStream;
 use super::types::{ChannelId, PER_COMMITMENT_SECRET_SIZE};
 use super::wire::WireFormat;
+use super::{BoltError, MalformableField};
 use bitcoin::Txid;
 use bitcoin::secp256k1::PublicKey;
 
@@ -107,6 +107,18 @@ impl WireFormat for MyCurrentFundingLocked {
 }
 
 impl ChannelReestablish {
+    /// Fields whose encoded bytes may be overwritten before sending: the
+    /// executor fills `your_last_per_commitment_secret` from the last secret the
+    /// counterparty revealed, so no IR parameter can make it invalid. See
+    /// [`MalformableField`].
+    pub const YOUR_LAST_PER_COMMITMENT_SECRET_FIELD: MalformableField = MalformableField {
+        name: "your_last_per_commitment_secret",
+        offset: 50,
+        len: 32,
+    };
+    pub const MALFORMABLE_FIELDS: &'static [MalformableField] =
+        &[Self::YOUR_LAST_PER_COMMITMENT_SECRET_FIELD];
+
     /// Encodes to wire format (without message type prefix).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -540,5 +552,16 @@ mod tests {
         let decoded = ChannelReestablish::decode(&msg.encode()).unwrap();
         assert!(decoded.tlvs.next_funding.is_none());
         assert!(decoded.tlvs.my_current_funding_locked.is_none());
+    }
+
+    #[test]
+    fn malformable_field_offsets_match_encoding() {
+        let msg = sample_channel_reestablish(None);
+        let encoded = crate::bolt::Message::ChannelReestablish(msg.clone()).encode();
+        let f = &ChannelReestablish::YOUR_LAST_PER_COMMITMENT_SECRET_FIELD;
+        assert_eq!(
+            &encoded[f.offset as usize..(f.offset + f.len) as usize],
+            msg.your_last_per_commitment_secret
+        );
     }
 }

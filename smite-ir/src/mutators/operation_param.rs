@@ -149,6 +149,11 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) -> bool {
             MessageType::CLOSING_SIGNED.malformable_fields(),
             rng,
         ),
+        Operation::SendChannelReestablish { malformation } => mutate_malformation(
+            malformation,
+            MessageType::CHANNEL_REESTABLISH.malformable_fields(),
+            rng,
+        ),
         Operation::SendChannelReady { include_alias } => {
             // Toggle the SCID alias TLV. Flipping always changes the value;
             // a random bool could repeat it and waste the mutation.
@@ -211,7 +216,6 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) -> bool {
         | Operation::SendUpdateFailHtlc
         | Operation::SendUpdateFailMalformedHtlc
         | Operation::SendUpdateFee
-        | Operation::SendChannelReestablish
         | Operation::Reconnect
         | Operation::SendGossipTimestampFilter
         | Operation::SendReplyChannelRange
