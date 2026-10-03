@@ -366,6 +366,10 @@ pub struct Executor<C, B, R> {
     /// Holder commitments we broadcast on-chain, checked at scenario end to
     /// confirm the target recovered every output it was owed.
     broadcast_commitments: Vec<BroadcastCommitmentRecord>,
+    /// HTLC-success transactions queued by a `BroadcastCommitment`, held back
+    /// until the commitment they spend is confirmed, since a second-stage HTLC
+    /// tx cannot enter the mempool before then (its relative timelock).
+    pending_htlc_sweeps: Vec<PendingHtlcSweep>,
 }
 
 /// A holder commitment we put on-chain, with the outputs the target must sweep.
@@ -374,6 +378,19 @@ struct BroadcastCommitmentRecord {
     txid: Txid,
     /// Output indices on that transaction the target was entitled to claim.
     target_outputs: Vec<u32>,
+}
+
+/// An HTLC-success transaction awaiting its commitment's confirmation before it
+/// can be broadcast.
+struct PendingHtlcSweep {
+    /// The second-stage HTLC-success transaction to broadcast once valid.
+    tx: bitcoin::Transaction,
+    /// Txid of the commitment whose output it spends; it can be broadcast once
+    /// that commitment is confirmed.
+    commitment_txid: Txid,
+    /// Output on the commitment the counterparty becomes entitled to claim once
+    /// this sweep reveals the preimage on-chain: the forward HTLC we offered it.
+    forward_vout: Option<u32>,
 }
 
 impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
@@ -404,12 +421,55 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             closed_channels: HashSet::new(),
             known_preimages: HashMap::new(),
             broadcast_commitments: Vec::new(),
+            pending_htlc_sweeps: Vec::new(),
         }
     }
 
     /// Returns a mutable reference to the underlying connection.
     pub fn conn_mut(&mut self) -> &mut C {
         &mut self.conn
+    }
+
+    /// Broadcasts any queued HTLC-success transactions whose commitment has
+    /// since confirmed, so their relative timelock is satisfied. Each one that
+    /// goes out reveals its preimage on-chain, so the forward HTLC we offered
+    /// the counterparty becomes an output it is now entitled to claim: that
+    /// output is added to the matching commitment's settlement record.
+    fn flush_pending_htlc_sweeps(&mut self) {
+        let mut still_pending = Vec::new();
+        for sweep in std::mem::take(&mut self.pending_htlc_sweeps) {
+            if self
+                .bitcoin_cli
+                .get_transaction_confirmations(sweep.commitment_txid)
+                == 0
+            {
+                still_pending.push(sweep);
+                continue;
+            }
+
+            let txid = sweep.tx.compute_txid();
+            if let Some(hex) = self.bitcoin_cli.sign_and_broadcast_tx(&sweep.tx)
+                && !self.private_mempool.iter().any(|(t, _)| *t == txid)
+            {
+                self.private_mempool.push((txid, hex));
+            }
+            self.unmined_txids.insert(txid);
+            log::debug!(
+                "released htlc-success sweep {txid} for commitment {}; forward leg vout {:?} now target-entitled",
+                sweep.commitment_txid,
+                sweep.forward_vout,
+            );
+
+            if let Some(vout) = sweep.forward_vout
+                && let Some(record) = self
+                    .broadcast_commitments
+                    .iter_mut()
+                    .find(|record| record.txid == sweep.commitment_txid)
+            {
+                record.target_outputs.push(vout);
+            }
+        }
+        self.pending_htlc_sweeps = still_pending;
     }
 
     /// Checks, for each holder commitment we broadcast, that the target claimed
@@ -1044,23 +1104,24 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         *sweep_htlcs,
                     ) {
                         log::debug!(
-                            "[{:?}] BroadcastCommitment: {} on {channel_id}, {} htlc sweep(s)",
+                            "[{:?}] BroadcastCommitment: {} on {channel_id}, {} htlc sweep(s) queued",
                             start.elapsed(),
                             plan.record.txid,
-                            plan.htlc_txs.len(),
+                            plan.pending_sweeps.len(),
                         );
-                        // Broadcast the commitment first, then any HTLC-success
-                        // sweeps that spend its outputs.
-                        for tx in std::iter::once(&plan.commitment_tx).chain(plan.htlc_txs.iter()) {
-                            let txid = tx.compute_txid();
-                            if let Some(hex) = self.bitcoin_cli.sign_and_broadcast_tx(tx)
-                                && !self.private_mempool.iter().any(|(t, _)| *t == txid)
-                            {
-                                self.private_mempool.push((txid, hex));
-                            }
-                            self.unmined_txids.insert(txid);
+                        // Broadcast only the commitment now. Its second-stage
+                        // HTLC-success sweeps are held back until the commitment
+                        // confirms, then released by the next `MineBlocks`.
+                        let txid = plan.commitment_tx.compute_txid();
+                        if let Some(hex) =
+                            self.bitcoin_cli.sign_and_broadcast_tx(&plan.commitment_tx)
+                            && !self.private_mempool.iter().any(|(t, _)| *t == txid)
+                        {
+                            self.private_mempool.push((txid, hex));
                         }
+                        self.unmined_txids.insert(txid);
                         self.broadcast_commitments.push(plan.record);
+                        self.pending_htlc_sweeps.extend(plan.pending_sweeps);
 
                         // The funding output is now spent: the channel is
                         // force-closed, so stop tracking it and remember it as
@@ -1229,6 +1290,9 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                 }
 
                 Operation::MineBlocks(v) => {
+                    // Release any queued HTLC-success sweeps whose commitment has
+                    // now confirmed, so this mine includes them.
+                    self.flush_pending_htlc_sweeps();
                     // Clear the private mempool and mine the requested blocks,
                     // adding those transactions to the first block.
                     let private_mempool: Vec<String> = std::mem::take(&mut self.private_mempool)
@@ -3495,13 +3559,14 @@ fn record_send_error(
     }
 }
 
-/// A planned commitment force close: the transactions to put on-chain and the
-/// record of outputs the target must later be shown to have claimed.
+/// A planned commitment force close: the commitment to broadcast now, the
+/// HTLC-success sweeps to release once it confirms, and the record of outputs
+/// the target must later be shown to have claimed.
 struct CommitmentBroadcastPlan {
-    /// The fully-witnessed holder commitment transaction.
+    /// The fully-witnessed holder commitment transaction, broadcast immediately.
     commitment_tx: bitcoin::Transaction,
-    /// HTLC-success transactions sweeping received HTLCs whose preimage we hold.
-    htlc_txs: Vec<bitcoin::Transaction>,
+    /// HTLC-success sweeps to queue until the commitment confirms.
+    pending_sweeps: Vec<PendingHtlcSweep>,
     /// Settlement record checked at scenario end.
     record: BroadcastCommitmentRecord,
 }
@@ -3534,8 +3599,18 @@ fn plan_commitment_broadcast(
         .config
         .build_broadcast_commitment(commitment_state, &state.holder, sig);
     let txid = broadcast.tx.compute_txid();
+    log::debug!(
+        "BroadcastCommitment {txid} outputs: to_local={:?}, to_remote={:?}, htlcs(vout, offered_by_holder)={:?}",
+        broadcast.to_local_vout,
+        broadcast.to_remote_vout,
+        broadcast
+            .htlcs
+            .iter()
+            .map(|htlc| (htlc.vout, htlc.offered_by_holder))
+            .collect::<Vec<_>>(),
+    );
 
-    let mut htlc_txs = Vec::new();
+    let mut pending_sweeps = Vec::new();
     let mut target_outputs = Vec::new();
 
     if revoked {
@@ -3547,8 +3622,12 @@ fn plan_commitment_broadcast(
         }
         target_outputs.extend(broadcast.htlcs.iter().map(|htlc| htlc.vout));
     } else {
-        // On a current commitment, sweep received HTLCs whose preimage we hold,
-        // revealing the preimage on-chain.
+        // On a current commitment, sweep received HTLCs whose preimage we hold.
+        // The sweep is queued, not broadcast now: a second-stage HTLC tx has a
+        // relative timelock and only becomes valid once the commitment confirms,
+        // so the next `MineBlocks` releases it. When it goes out it reveals the
+        // preimage, making the paired forward HTLC the target's to claim, which
+        // the flush then records.
         let mut swept_hashes = HashSet::new();
         if sweep_htlcs {
             for htlc in &broadcast.htlcs {
@@ -3565,24 +3644,32 @@ fn plan_commitment_broadcast(
                     htlc.vout,
                     preimage,
                 ) {
-                    htlc_txs.push(tx);
+                    let forward_vout = broadcast
+                        .htlcs
+                        .iter()
+                        .find(|forward| {
+                            forward.offered_by_holder
+                                && forward.htlc.payment_hash == htlc.htlc.payment_hash
+                        })
+                        .map(|forward| forward.vout);
+                    pending_sweeps.push(PendingHtlcSweep {
+                        tx,
+                        commitment_txid: txid,
+                        forward_vout,
+                    });
                     swept_hashes.insert(htlc.htlc.payment_hash);
                 }
             }
         }
 
-        // The target must not lose money on either HTLC leg: a forward HTLC we
-        // offered it becomes claimable once we reveal the preimage, while a
-        // received HTLC we leave unclaimed is reclaimed by the target at its
-        // timeout. `to_local` is ours on a current commitment, `to_remote` the
-        // target's trivially; neither is checked.
+        // A received HTLC we do not sweep is reclaimed by the target at its
+        // timeout, so it is the target's. A received HTLC we do sweep is ours;
+        // the paired forward HTLC becomes the target's only once that sweep
+        // reveals the preimage, so it is recorded by the flush, not here.
+        // `to_local` is ours on a current commitment and `to_remote` trivially
+        // the target's, so neither is checked.
         for htlc in &broadcast.htlcs {
-            let target_entitled = if htlc.offered_by_holder {
-                swept_hashes.contains(&htlc.htlc.payment_hash)
-            } else {
-                !swept_hashes.contains(&htlc.htlc.payment_hash)
-            };
-            if target_entitled {
+            if !htlc.offered_by_holder && !swept_hashes.contains(&htlc.htlc.payment_hash) {
                 target_outputs.push(htlc.vout);
             }
         }
@@ -3590,7 +3677,7 @@ fn plan_commitment_broadcast(
 
     Some(CommitmentBroadcastPlan {
         commitment_tx: broadcast.tx,
-        htlc_txs,
+        pending_sweeps,
         record: BroadcastCommitmentRecord {
             txid,
             target_outputs,

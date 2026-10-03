@@ -371,6 +371,13 @@ impl BitcoinCli {
             if stderr.contains("tx with dust output") || stderr.contains("min relay fee not met") {
                 return Some(signed_tx.hex);
             }
+            // A relative/absolute timelock not yet satisfied (e.g. an anchor
+            // second-stage HTLC tx needs the commitment confirmed first). It
+            // cannot enter the mempool or a block now, so skip it rather than
+            // crash: the fuzzer legitimately produces such premature spends.
+            if stderr.contains("non-BIP68-final") || stderr.contains("non-final") {
+                return None;
+            }
             panic!("bitcoin-cli sendrawtransaction failed: {stderr}");
         }
 
