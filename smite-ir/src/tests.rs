@@ -4,12 +4,13 @@ use bitcoin::secp256k1::SecretKey;
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use rand::{Rng, RngExt};
-use smite::bolt::{MAX_MESSAGE_SIZE, ShortChannelId};
+use smite::bolt::{ChannelId, MAX_MESSAGE_SIZE, ShortChannelId};
 
 use super::*;
 use generators::{
     AnyGenerator, ChannelAnnouncementGenerator, ChannelReadyGenerator, ChannelUpdateGenerator,
     FundingCreatedGenerator, FundingFlowGenerator, NodeAnnouncementGenerator, OpenChannelGenerator,
+    SendErrorGenerator, SendWarningGenerator,
 };
 use minimizers::{CommonSubexpressionEliminator, DeadCodeEliminator, Minimizer};
 use mutators::{
@@ -609,6 +610,42 @@ fn display_send_shutdown_program() {
 }
 
 #[test]
+fn display_send_error_and_warning_program() {
+    let program = Program {
+        instructions: vec![
+            Instruction {
+                operation: Operation::LoadChannelId([0x11; 32]),
+                inputs: vec![],
+            },
+            Instruction {
+                operation: Operation::LoadBytes(b"fatal".to_vec()),
+                inputs: vec![],
+            },
+            Instruction {
+                operation: Operation::SendError,
+                inputs: vec![0, 1],
+            },
+            Instruction {
+                operation: Operation::LoadChannelId([0x22; 32]),
+                inputs: vec![],
+            },
+            Instruction {
+                operation: Operation::LoadBytes(b"notice".to_vec()),
+                inputs: vec![],
+            },
+            Instruction {
+                operation: Operation::SendWarning,
+                inputs: vec![3, 4],
+            },
+        ],
+    };
+
+    let lines: Vec<_> = program.to_string().lines().map(str::to_owned).collect();
+    assert_eq!(lines[2], "SendError(v0, v1)");
+    assert_eq!(lines[5], "SendWarning(v3, v4)");
+}
+
+#[test]
 fn postcard_roundtrip() {
     let program = Program {
         instructions: vec![
@@ -936,7 +973,9 @@ fn any_generator_all_is_complete() {
             | AnyGenerator::LegacyClose(_)
             | AnyGenerator::UpdateFee(_)
             | AnyGenerator::GossipQuery(_)
-            | AnyGenerator::AnnouncementSignatures(_) => 15,
+            | AnyGenerator::AnnouncementSignatures(_)
+            | AnyGenerator::SendError(_)
+            | AnyGenerator::SendWarning(_) => 17,
         }
     };
     assert_eq!(AnyGenerator::ALL.len(), entry_count(AnyGenerator::ALL[0]));
@@ -1621,6 +1660,74 @@ fn generated_channel_update_program_structure() {
         .filter(|op| matches!(op, Operation::BuildChannelUpdate { .. }))
         .count();
     assert_eq!(build_count, 1, "expected exactly one BuildChannelUpdate");
+}
+
+fn generate_error_program(seed: u64) -> Program {
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut builder = ProgramBuilder::new();
+    SendErrorGenerator.generate(&mut builder, &mut rng);
+    builder.build()
+}
+
+fn generate_warning_program(seed: u64) -> Program {
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut builder = ProgramBuilder::new();
+    SendWarningGenerator.generate(&mut builder, &mut rng);
+    builder.build()
+}
+
+fn assert_send_error_like_program(program: &Program, is_error: bool) {
+    assert_well_formed(program);
+    let send = program.instructions.last().expect("send instruction");
+    assert!(matches!(
+        (&send.operation, is_error),
+        (Operation::SendError, true) | (Operation::SendWarning, false)
+    ));
+    assert_eq!(program.instructions.len(), 3);
+    assert!(matches!(
+        program.instructions[send.inputs[0]].operation,
+        Operation::LoadChannelId(_)
+    ));
+    assert!(matches!(
+        program.instructions[send.inputs[1]].operation,
+        Operation::LoadBytes(_)
+    ));
+}
+
+fn generated_send_targets_all_channels(program: &Program) -> bool {
+    let send = program.instructions.last().expect("send instruction");
+    matches!(
+        program.instructions[send.inputs[0]].operation,
+        Operation::LoadChannelId(id) if id == ChannelId::ALL.0
+    )
+}
+
+#[test]
+fn generated_send_error_programs_are_well_formed_and_vary_scope() {
+    let programs: Vec<_> = (0..100).map(generate_error_program).collect();
+    for program in &programs {
+        assert_send_error_like_program(program, true);
+    }
+    assert!(programs.iter().any(generated_send_targets_all_channels));
+    assert!(
+        programs
+            .iter()
+            .any(|program| !generated_send_targets_all_channels(program))
+    );
+}
+
+#[test]
+fn generated_send_warning_programs_are_well_formed_and_vary_scope() {
+    let programs: Vec<_> = (0..100).map(generate_warning_program).collect();
+    for program in &programs {
+        assert_send_error_like_program(program, false);
+    }
+    assert!(programs.iter().any(generated_send_targets_all_channels));
+    assert!(
+        programs
+            .iter()
+            .any(|program| !generated_send_targets_all_channels(program))
+    );
 }
 
 #[test]

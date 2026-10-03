@@ -161,9 +161,12 @@ impl Fixture {
 
     /// Records `pending` as the negotiation for its `temporary_channel_id`.
     pub fn with_negotiation(mut self, pending: PendingChannel) -> Self {
+        let temporary_channel_id = pending.open_channel.temporary_channel_id;
         self.executor
             .negotiations
-            .insert(pending.open_channel.temporary_channel_id, pending);
+            .entry(temporary_channel_id)
+            .or_default()
+            .live = Some(pending);
         self
     }
 
@@ -197,6 +200,7 @@ impl Fixture {
         self.executor
             .negotiations
             .get(id)
+            .and_then(|negotiation| negotiation.live.as_ref())
             .expect("negotiation recorded")
     }
 

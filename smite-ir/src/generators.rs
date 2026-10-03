@@ -11,6 +11,7 @@ mod channel_close;
 mod channel_ready;
 mod channel_update;
 mod commitment_dance;
+mod error;
 mod funding_created;
 mod funding_flow;
 mod gossip_query;
@@ -19,6 +20,7 @@ mod node_announcement;
 mod open_channel;
 mod reconnect;
 mod update_fee;
+mod warning;
 
 pub use announcement_signatures::AnnouncementSignaturesGenerator;
 pub use channel_announcement::ChannelAnnouncementGenerator;
@@ -26,6 +28,7 @@ pub use channel_close::ChannelCloseGenerator;
 pub use channel_ready::ChannelReadyGenerator;
 pub use channel_update::ChannelUpdateGenerator;
 pub use commitment_dance::CommitmentDanceGenerator;
+pub use error::SendErrorGenerator;
 pub use funding_created::FundingCreatedGenerator;
 pub use funding_flow::FundingFlowGenerator;
 pub use gossip_query::GossipQueryGenerator;
@@ -34,6 +37,7 @@ pub use node_announcement::NodeAnnouncementGenerator;
 pub use open_channel::OpenChannelGenerator;
 pub use reconnect::ReconnectGenerator;
 pub use update_fee::UpdateFeeGenerator;
+pub use warning::SendWarningGenerator;
 
 use rand::Rng;
 
@@ -63,6 +67,8 @@ pub enum AnyGenerator {
     UpdateFee(UpdateFeeGenerator),
     GossipQuery(GossipQueryGenerator),
     AnnouncementSignatures(AnnouncementSignaturesGenerator),
+    SendError(SendErrorGenerator),
+    SendWarning(SendWarningGenerator),
 }
 
 impl AnyGenerator {
@@ -87,6 +93,8 @@ impl AnyGenerator {
         Self::UpdateFee(UpdateFeeGenerator),
         Self::GossipQuery(GossipQueryGenerator),
         Self::AnnouncementSignatures(AnnouncementSignaturesGenerator),
+        Self::SendError(SendErrorGenerator),
+        Self::SendWarning(SendWarningGenerator),
     ];
 }
 
@@ -107,6 +115,8 @@ impl Generator for AnyGenerator {
             Self::UpdateFee(generator) => generator.generate(builder, rng),
             Self::GossipQuery(generator) => generator.generate(builder, rng),
             Self::AnnouncementSignatures(generator) => generator.generate(builder, rng),
+            Self::SendError(generator) => generator.generate(builder, rng),
+            Self::SendWarning(generator) => generator.generate(builder, rng),
         }
     }
 }

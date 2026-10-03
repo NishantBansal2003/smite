@@ -1166,6 +1166,31 @@ fn execute_recv_funding_signed_invalid_signature() {
 }
 
 #[test]
+fn execute_send_error_keeps_in_flight_funding_signed_validation() {
+    let channel_id = funding_channel_id();
+    let mut b = ProgramBuilder::new();
+    let funding_created = send_funding_created(&mut b);
+    send_error(&mut b, channel_id);
+    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+
+    let mut fx = Fixture::new()
+        .with_negotiation(sample_funding_negotiation())
+        .queue(&Message::FundingSigned(FundingSigned {
+            channel_id,
+            signature: Signature::from_compact(&[0u8; 64])
+                .expect("zero bytes parse as a signature"),
+        }));
+    let err = fx.run_err(&b.build());
+
+    let ExecuteError::Violation(Violation::InvalidFundingSigned(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, channel_id);
+    assert!(reason.contains("invalid funding_signed: signature is not valid"));
+    assert!(fx.channel_states().contains_key(&channel_id));
+}
+
+#[test]
 fn execute_recv_funding_signed_after_invalid_funding_created() {
     let channel_id = funding_channel_id();
 
@@ -1310,6 +1335,98 @@ fn execute_send_shutdown_empty_scriptpubkey() {
     let sd: Shutdown = fx.sent(0);
     assert_eq!(sd.channel_id, channel_id);
     assert_eq!(sd.scriptpubkey, b"");
+}
+
+#[test]
+fn execute_send_error_forgets_funded_channel() {
+    let channel_id = funding_channel_id();
+    let mut b = ProgramBuilder::new();
+    let funding_created = send_funding_created(&mut b);
+    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    send_error(&mut b, channel_id);
+
+    let mut fx = recv_funding_signed_fixture();
+    fx.run(&b.build());
+
+    assert!(fx.channel_states().is_empty());
+    assert_eq!(fx.sent_len(), 2);
+    let error: smite::bolt::Error = fx.sent(1);
+    assert_eq!(error.channel_id, channel_id);
+    assert_eq!(error.data, [] as [u8; 0]);
+}
+
+#[test]
+fn execute_send_error_for_unknown_channel_leaves_state_unchanged() {
+    let channel_id = ChannelId::new([0xcc; 32]);
+    let mut b = ProgramBuilder::new();
+    let funding_created = send_funding_created(&mut b);
+    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    send_error(&mut b, channel_id);
+
+    let mut fx = recv_funding_signed_fixture();
+    fx.run(&b.build());
+
+    assert!(fx.channel_states().contains_key(&funding_channel_id()));
+    assert_eq!(fx.sent_len(), 2);
+    let error: smite::bolt::Error = fx.sent(1);
+    assert_eq!(error.channel_id, channel_id);
+}
+
+#[test]
+fn execute_send_error_for_all_channels_forgets_funded_channels() {
+    let mut b = ProgramBuilder::new();
+    let funding_created = send_funding_created(&mut b);
+    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    send_error(&mut b, ChannelId::ALL);
+
+    let mut fx = recv_funding_signed_fixture();
+    fx.run(&b.build());
+
+    assert!(fx.channel_states().is_empty());
+    let error: smite::bolt::Error = fx.sent(1);
+    assert_eq!(error.channel_id, ChannelId::ALL);
+}
+
+#[test]
+fn execute_recv_accept_channel_in_flight_when_error_sent() {
+    let temporary_channel_id = TemporaryChannelId::new([0xbb; 32]);
+    let mut b = ProgramBuilder::new();
+    let first = send_open_channel(&mut b, &announced_open_channel());
+    send_error(&mut b, temporary_channel_id);
+
+    let mut second = first.vars;
+    second.funding_satoshis = b.append(Operation::LoadAmount(200_000), &[]);
+    second.push_msat = b.append(Operation::LoadAmount(200_000_001), &[]);
+    second.built = b.append(Operation::BuildOpenChannel, &second.build_inputs());
+    b.append(Operation::SendOpenChannel, &[second.built]);
+    b.append(Operation::RecvAcceptChannel, &[first.sent]);
+
+    let mut fx = Fixture::new().queue(&Message::AcceptChannel(sample_accept_channel()));
+    fx.run(&b.build());
+
+    let live = fx.negotiation(&temporary_channel_id);
+    assert_eq!(live.open_channel.funding_satoshis, 200_000);
+    assert_eq!(live.open_channel.push_msat, 200_000_001);
+    assert!(live.accept_channel.is_none());
+    assert_eq!(fx.queued_len(), 0);
+}
+
+#[test]
+fn execute_send_warning_does_not_change_channel_state() {
+    let channel_id = funding_channel_id();
+    let mut b = ProgramBuilder::new();
+    let funding_created = send_funding_created(&mut b);
+    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    send_warning(&mut b, channel_id);
+
+    let mut fx = recv_funding_signed_fixture();
+    fx.run(&b.build());
+
+    assert!(fx.channel_states().contains_key(&channel_id));
+    assert_eq!(fx.sent_len(), 2);
+    let warning: smite::bolt::Warning = fx.sent(1);
+    assert_eq!(warning.channel_id, channel_id);
+    assert_eq!(warning.data, [] as [u8; 0]);
 }
 
 #[test]

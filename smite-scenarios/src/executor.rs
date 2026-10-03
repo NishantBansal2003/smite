@@ -18,7 +18,7 @@ use smite::bolt::{
     QueryShortChannelIdsTlvs, ReplyChannelRange, ReplyChannelRangeTlvs, ReplyShortChannelIdsEnd,
     RevokeAndAck, ShortChannelId, Shutdown, TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs,
     UpdateFailHtlc, UpdateFailHtlcTlvs, UpdateFailMalformedHtlc, UpdateFee, UpdateFulfillHtlc,
-    UpdateFulfillHtlcTlvs, WireFormat,
+    UpdateFulfillHtlcTlvs, Warning, WireFormat,
 };
 use smite::channel_tx::{
     ChannelConfig, ChannelPartyConfig, ChannelState, FundingTransaction, HolderIdentity, Htlc,
@@ -35,7 +35,7 @@ use smite::violation::Violation;
 use super::targets::TargetRpc;
 use smite_ir::operation::AcceptChannelField;
 use smite_ir::{Malformation, Operation, Program, Variable, VariableType};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 /// The timeout used when receiving messages from the target. We will wait this
@@ -287,6 +287,26 @@ pub struct GossipState {
     pub short_channel_ids_query_pending: bool,
 }
 
+/// Negotiations associated with one `temporary_channel_id`.
+#[derive(Default)]
+struct ChannelNegotiation {
+    /// Current negotiation, if any.
+    live: Option<PendingChannel>,
+    /// Failed negotiations whose `accept_channel` may still be in flight.
+    awaiting_orphan_reply: VecDeque<PendingChannel>,
+}
+
+impl ChannelNegotiation {
+    /// Fails the live negotiation, preserving it only if its reply may be in flight.
+    fn fail(&mut self) {
+        if let Some(pending) = self.live.take()
+            && pending.accept_channel.is_none()
+        {
+            self.awaiting_orphan_reply.push_back(pending);
+        }
+    }
+}
+
 /// Executes IR programs against a target over an established connection.
 pub struct Executor<C, B, R> {
     /// Connection used to send and receive Lightning messages.
@@ -302,14 +322,14 @@ pub struct Executor<C, B, R> {
     /// channel's static configuration and initial commitment state, then
     /// updated as commitments are exchanged and revoked.
     channel_states: HashMap<ChannelId, ChannelState>,
-    /// Negotiation state captured during program execution, keyed by
-    /// `temporary_channel_id`, so the funding flow can build commitments from
-    /// the parameters actually sent on the wire.
-    negotiations: HashMap<TemporaryChannelId, PendingChannel>,
     /// Every pubkey revealed on the wire by either side, mapped to its origin.
     /// We may send the same pubkey more than once, keeping its first origin.
     /// The target must not send a pubkey whose private key is or will be known.
     revealed_pubkeys: HashMap<PublicKey, KeyOrigin>,
+    /// Negotiation state captured during program execution, keyed by
+    /// `temporary_channel_id`, so the funding flow can build commitments from
+    /// the parameters actually sent on the wire.
+    negotiations: HashMap<TemporaryChannelId, ChannelNegotiation>,
     /// Transactions stored outside Bitcoin Core's mempool, typically because they
     /// were rejected by mempool policy, to be included in the next `MineBlocks`
     /// operation. Each is stored as `(txid, raw_hex)`: re-signing the same
@@ -325,11 +345,9 @@ pub struct Executor<C, B, R> {
     /// Gossip learnt from the target and gossip queries awaiting its answers,
     /// updated wherever a message is received.
     gossip: GossipState,
-    /// Channels whose cooperative close has completed and whose state has been
-    /// removed from `channel_states`. Remembered so a `channel_ready` the target
-    /// legitimately sent for the channel before the close (e.g. right after the
-    /// funding confirmed) that we only read after tearing the channel down is
-    /// recognized as the stale in-flight message it is, not a `Violation`.
+    /// Channels which the target has closed or we have failed. Remembered so an
+    /// already-in-flight `channel_ready` is ignored rather than reported as an
+    /// unknown-channel violation.
     closed_channels: HashSet<ChannelId>,
 }
 
@@ -921,6 +939,33 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     Some(Variable::SentShutdown)
                 }
 
+                Operation::SendError => {
+                    let error = build_error(&variables, &instr.inputs);
+                    let channel_id = error.channel_id;
+                    let encoded = Message::Error(error).encode();
+                    log::debug!("[{:?}] SendError: {} bytes", start.elapsed(), encoded.len());
+                    self.conn.send_message(&encoded)?;
+                    record_send_error(
+                        &mut self.negotiations,
+                        &mut self.channel_states,
+                        &mut self.closed_channels,
+                        channel_id,
+                    );
+                    None
+                }
+
+                Operation::SendWarning => {
+                    let warning = build_warning(&variables, &instr.inputs);
+                    let encoded = Message::Warning(warning).encode();
+                    log::debug!(
+                        "[{:?}] SendWarning: {} bytes",
+                        start.elapsed(),
+                        encoded.len()
+                    );
+                    self.conn.send_message(&encoded)?;
+                    None
+                }
+
                 Operation::RecvAcceptChannel => {
                     consume_affine(
                         &mut variables,
@@ -937,17 +982,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         RECV_IDLE_TIMEOUT,
                     )?;
                     log::debug!("[{:?}] RecvAcceptChannel: received", start.elapsed());
-                    AcceptChannelOracle.evaluate(&AcceptChannelContext {
-                        accept_channel: &ac,
-                        negotiation: self.negotiations.get(&ac.temporary_channel_id),
-                        negotiated_features: &self.context.negotiated_features,
-                        revealed_pubkeys: &self.revealed_pubkeys,
-                    })?;
                     record_recv_accept_channel(
                         &mut self.negotiations,
                         &mut self.revealed_pubkeys,
                         &ac,
-                    );
+                        &self.context.negotiated_features,
+                    )?;
                     Some(Variable::AcceptChannel(ac))
                 }
 
@@ -1343,7 +1383,7 @@ fn build_funding_created(
     variables: &[Option<Variable>],
     inputs: &[usize],
     channel_states: &mut HashMap<ChannelId, ChannelState>,
-    negotiations: &mut HashMap<TemporaryChannelId, PendingChannel>,
+    negotiations: &mut HashMap<TemporaryChannelId, ChannelNegotiation>,
     mined_txids: &HashSet<Txid>,
     malformation: Option<&Malformation>,
 ) -> Result<Vec<u8>, ExecuteError> {
@@ -1377,7 +1417,10 @@ fn build_funding_created(
     // Without both the recorded `open_channel` and the peer's `accept_channel`
     // we cannot build the commitment to sign, so fall back to the unsigned
     // message with any malformation applied and leave `channel_states` untouched.
-    let Some(pending) = negotiations.get(&temporary_channel_id) else {
+    let Some(pending) = negotiations
+        .get_mut(&temporary_channel_id)
+        .and_then(|negotiation| negotiation.live.as_mut())
+    else {
         return Ok(encoded);
     };
     let open_channel = &pending.open_channel;
@@ -1512,9 +1555,7 @@ fn build_funding_created(
     // so repeated `funding_created` messages can still be built, but a later
     // `open_channel` reusing this `temporary_channel_id` starts a fresh
     // negotiation.
-    if let Some(pending) = negotiations.get_mut(&temporary_channel_id) {
-        pending.funding_built = true;
-    }
+    pending.funding_built = true;
 
     Ok(encoded)
 }
@@ -2144,7 +2185,7 @@ fn reconnect(
     conn: &mut impl Connection,
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     closed_channels: &HashSet<ChannelId>,
-    negotiations: &mut HashMap<TemporaryChannelId, PendingChannel>,
+    negotiations: &mut HashMap<TemporaryChannelId, ChannelNegotiation>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     gossip: &mut GossipState,
     context: &ProgramContext,
@@ -2154,7 +2195,15 @@ fn reconnect(
     // BOLT 2: after a reconnect, the target discards any `open_channel` it
     // has not yet received a `funding_created` for, so the
     // `temporary_channel_id` may be reused for a new negotiation.
-    negotiations.retain(|_, pending| pending.funding_built);
+    negotiations.retain(|_, negotiation| {
+        negotiation
+            .live
+            .as_ref()
+            .is_some_and(|pending| pending.funding_built)
+    });
+    for negotiation in negotiations.values_mut() {
+        negotiation.awaiting_orphan_reply.clear();
+    }
 
     // Likewise it may forget a channel it has not sent `funding_signed` for.
     // Its state is kept, as a `funding_signed` we never read may have been
@@ -2506,6 +2555,22 @@ fn build_shutdown(variables: &[Option<Variable>], inputs: &[usize]) -> Shutdown 
     let channel_id = resolve_channel_id(variables, inputs[0]);
     let scriptpubkey = resolve_bytes(variables, inputs[1]).to_vec();
     Shutdown::for_channel(channel_id, scriptpubkey)
+}
+
+/// Builds an `Error` message from 2 input variables (wire order).
+fn build_error(variables: &[Option<Variable>], inputs: &[usize]) -> smite::bolt::Error {
+    smite::bolt::Error {
+        channel_id: resolve_channel_id(variables, inputs[0]),
+        data: resolve_bytes(variables, inputs[1]).to_vec(),
+    }
+}
+
+/// Builds a `Warning` message from 2 input variables (wire order).
+fn build_warning(variables: &[Option<Variable>], inputs: &[usize]) -> Warning {
+    Warning {
+        channel_id: resolve_channel_id(variables, inputs[0]),
+        data: resolve_bytes(variables, inputs[1]).to_vec(),
+    }
 }
 
 /// Builds a signed `ChannelAnnouncement` from 7 input variables.
@@ -3161,7 +3226,7 @@ fn is_channel_ready_expected(
 /// keeping only the first origin of each. `instruction` is the index of the
 /// `SendOpenChannel` instruction.
 fn record_send_open_channel(
-    negotiations: &mut HashMap<TemporaryChannelId, PendingChannel>,
+    negotiations: &mut HashMap<TemporaryChannelId, ChannelNegotiation>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     open_channel: &OpenChannel,
     instruction: usize,
@@ -3175,39 +3240,80 @@ fn record_send_open_channel(
             .or_insert(KeyOrigin::Ours { instruction });
     }
 
-    if negotiations
-        .get(&open_channel.temporary_channel_id)
+    let negotiation = negotiations
+        .entry(open_channel.temporary_channel_id)
+        .or_default();
+    if negotiation
+        .live
+        .as_ref()
         .is_some_and(|pending| !pending.funding_built)
     {
         return;
     }
 
-    negotiations.insert(
-        open_channel.temporary_channel_id,
-        PendingChannel {
-            open_channel: open_channel.clone(),
-            accept_channel: None,
-            funding_built: false,
-        },
-    );
+    negotiation.live = Some(PendingChannel {
+        open_channel: open_channel.clone(),
+        accept_channel: None,
+        funding_built: false,
+    });
 }
 
-/// Pairs a received `accept_channel` with the recorded `open_channel` of the
-/// same `temporary_channel_id`, and records its pubkeys in `revealed_pubkeys`.
+/// Validates a received `accept_channel` against the negotiation it answers.
 ///
-/// # Panics
-///
-/// Panics if no matching `open_channel` exists. This should be unreachable, as
-/// `AcceptChannelOracle` reports such messages as a [`Violation`].
+/// Replies to failed negotiations are checked against those negotiations,
+/// oldest first, because a target may have sent its reply before receiving our
+/// `error`. A valid orphan reply is consumed without restoring the failed
+/// negotiation.
 fn record_recv_accept_channel(
-    negotiations: &mut HashMap<TemporaryChannelId, PendingChannel>,
+    negotiations: &mut HashMap<TemporaryChannelId, ChannelNegotiation>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     accept_channel: &AcceptChannel,
-) {
-    negotiations
-        .get_mut(&accept_channel.temporary_channel_id)
-        .expect("AcceptChannelOracle guaranteed this temporary_channel_id exists")
-        .accept_channel = Some(accept_channel.clone());
+    negotiated_features: &Features,
+) -> Result<(), Violation> {
+    fn evaluate(
+        accept_channel: &AcceptChannel,
+        negotiation: Option<&PendingChannel>,
+        negotiated_features: &Features,
+        revealed_pubkeys: &HashMap<PublicKey, KeyOrigin>,
+    ) -> Result<(), Violation> {
+        AcceptChannelOracle.evaluate(&AcceptChannelContext {
+            accept_channel,
+            negotiation,
+            negotiated_features,
+            revealed_pubkeys,
+        })
+    }
+    let Some(negotiation) = negotiations.get_mut(&accept_channel.temporary_channel_id) else {
+        return evaluate(accept_channel, None, negotiated_features, revealed_pubkeys);
+    };
+
+    let mut oldest_violation = None;
+    while let Some(orphan) = negotiation.awaiting_orphan_reply.pop_front() {
+        match evaluate(
+            accept_channel,
+            Some(&orphan),
+            negotiated_features,
+            revealed_pubkeys,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(violation) => _ = oldest_violation.get_or_insert(violation),
+        }
+    }
+
+    let Some(live) = negotiation.live.as_mut() else {
+        return Err(oldest_violation.unwrap_or_else(|| {
+            evaluate(accept_channel, None, negotiated_features, revealed_pubkeys)
+                .expect_err("no live negotiation must fail as unknown")
+        }));
+    };
+    evaluate(
+        accept_channel,
+        Some(live),
+        negotiated_features,
+        revealed_pubkeys,
+    )
+    .map_err(|violation| oldest_violation.unwrap_or(violation))?;
+    live.accept_channel = Some(accept_channel.clone());
 
     let channel = accept_channel.temporary_channel_id;
     // Static pubkeys may recur across channels, so keep the first origin.
@@ -3224,6 +3330,8 @@ fn record_recv_accept_channel(
             commitment_number: 0,
         },
     );
+
+    Ok(())
 }
 
 /// Records that a `funding_signed` has been accepted for its channel.
@@ -3240,6 +3348,35 @@ fn record_recv_funding_signed(
         .get_mut(&funding_signed.channel_id)
         .expect("FundingSignedOracle guaranteed this channel_id exists")
         .funding_signed_received = true;
+}
+
+/// Fails a sent-to channel while retaining any replies that may already be in flight.
+fn record_send_error(
+    negotiations: &mut HashMap<TemporaryChannelId, ChannelNegotiation>,
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    closed_channels: &mut HashSet<ChannelId>,
+    channel_id: ChannelId,
+) {
+    if channel_id == ChannelId::ALL {
+        negotiations.values_mut().for_each(ChannelNegotiation::fail);
+        channel_states.retain(|id, state| {
+            let keep = !state.funding_signed_received;
+            if !keep {
+                closed_channels.insert(*id);
+            }
+            keep
+        });
+    } else {
+        if let Some(negotiation) = negotiations.get_mut(&channel_id) {
+            negotiation.fail();
+        }
+        if let Some(state) = channel_states.get(&channel_id)
+            && state.funding_signed_received
+        {
+            channel_states.remove(&channel_id);
+            closed_channels.insert(channel_id);
+        }
+    }
 }
 
 /// Records a received `channel_ready`'s `second_per_commitment_point` as the

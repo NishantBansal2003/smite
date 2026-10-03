@@ -454,6 +454,18 @@ pub enum Operation {
     ///   0: `channel_id`   (`ChannelId`)
     ///   1: `scriptpubkey` (`Bytes`)
     SendShutdown,
+    /// Build and send an `error` message (BOLT 1, type 17).
+    ///
+    /// Inputs (2):
+    ///   0: `channel_id` (`ChannelId`, all zeros = all channels)
+    ///   1: `data` (`Bytes`)
+    SendError,
+    /// Build and send a `warning` message (BOLT 1, type 1).
+    ///
+    /// Inputs (2):
+    ///   0: `channel_id` (`ChannelId`, all zeros = not channel-specific)
+    ///   1: `data` (`Bytes`)
+    SendWarning,
     /// Receive and parse an `accept_channel` response.
     /// Produces an `AcceptChannel` compound variable.
     RecvAcceptChannel,
@@ -923,6 +935,8 @@ impl fmt::Display for Operation {
             ),
             Self::SendReplyShortChannelIdsEnd => write!(f, "SendReplyShortChannelIdsEnd"),
             Self::SendShutdown => write!(f, "SendShutdown"),
+            Self::SendError => write!(f, "SendError"),
+            Self::SendWarning => write!(f, "SendWarning"),
             Self::RecvAcceptChannel => write!(f, "RecvAcceptChannel"),
             Self::RecvFundingSigned => write!(f, "RecvFundingSigned"),
             Self::RecvShutdown => write!(f, "RecvShutdown"),
@@ -1006,6 +1020,8 @@ impl Operation {
             | Self::SendRevokeAndAck
             | Self::SettleChannel
             | Self::RecvChannelReady
+            | Self::SendError
+            | Self::SendWarning
             | Self::MineBlocks(_)
             | Self::BroadcastTransaction => None,
             Self::SendOpenChannel => Some(VariableType::SentOpenChannel),
@@ -1241,9 +1257,9 @@ impl Operation {
                 VariableType::ChainHash, // chain_hash
                 VariableType::U8,        // full_information
             ],
-            Self::SendShutdown => vec![
+            Self::SendShutdown | Self::SendError | Self::SendWarning => vec![
                 VariableType::ChannelId, // channel_id
-                VariableType::Bytes,     // scriptpubkey
+                VariableType::Bytes,     // scriptpubkey or message data
             ],
             Self::RecvAcceptChannel => vec![VariableType::SentOpenChannel],
             Self::RecvFundingSigned => vec![VariableType::SentFundingCreated],
@@ -1308,6 +1324,8 @@ impl Operation {
             | Self::SendRevokeAndAck
             | Self::SettleChannel
             | Self::SendShutdown
+            | Self::SendError
+            | Self::SendWarning
             | Self::Reconnect
             | Self::RecvShutdown
             | Self::SendGossipTimestampFilter
@@ -1396,6 +1414,8 @@ impl Operation {
             | Self::RecvClosingSig
             | Self::SendClosingSigned { .. }
             | Self::RecvClosingSigned
+            | Self::SendError
+            | Self::SendWarning
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned
             | Self::RecvChannelReady
@@ -1458,7 +1478,8 @@ impl Operation {
             | Self::SendGossipTimestampFilter
             | Self::SendReplyChannelRange
             | Self::SendReplyShortChannelIdsEnd
-            | Self::SendShutdown => true,
+            | Self::SendShutdown
+            | Self::SendWarning => true,
             // `CreateFundingTransaction` selects coins from the wallet, whose
             // contents change as transactions are created and broadcast.
             // `SendFundingCreated` builds its message from the recorded
@@ -1479,6 +1500,7 @@ impl Operation {
             | Self::RecvClosingSig
             | Self::SendClosingSigned { .. }
             | Self::RecvClosingSigned
+            | Self::SendError
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned
             | Self::RecvChannelReady
@@ -1561,6 +1583,8 @@ impl Operation {
             | Self::SendRevokeAndAck
             | Self::SettleChannel
             | Self::SendShutdown
+            | Self::SendError
+            | Self::SendWarning
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned
             | Self::RecvChannelReady

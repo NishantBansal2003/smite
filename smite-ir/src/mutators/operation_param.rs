@@ -227,6 +227,8 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) -> bool {
         | Operation::SendRevokeAndAck
         | Operation::SettleChannel
         | Operation::SendShutdown
+        | Operation::SendError
+        | Operation::SendWarning
         | Operation::RecvAcceptChannel
         | Operation::RecvFundingSigned
         | Operation::RecvChannelReady

@@ -357,6 +357,20 @@ pub fn send_channel_announcement(b: &mut ProgramBuilder, scid: usize) {
     b.append(Operation::SendMessage, &[announcement]);
 }
 
+/// Emits a `SendError` with empty data for `channel_id`.
+pub fn send_error(b: &mut ProgramBuilder, channel_id: ChannelId) {
+    let channel_id = b.append(Operation::LoadChannelId(channel_id.0), &[]);
+    let data = b.append(Operation::LoadBytes(Vec::new()), &[]);
+    b.append(Operation::SendError, &[channel_id, data]);
+}
+
+/// Emits a `SendWarning` with empty data for `channel_id`.
+pub fn send_warning(b: &mut ProgramBuilder, channel_id: ChannelId) {
+    let channel_id = b.append(Operation::LoadChannelId(channel_id.0), &[]);
+    let data = b.append(Operation::LoadBytes(Vec::new()), &[]);
+    b.append(Operation::SendWarning, &[channel_id, data]);
+}
+
 // -- Malformed programs --
 
 /// Builds a program from `(operation, inputs)` pairs, skipping the
