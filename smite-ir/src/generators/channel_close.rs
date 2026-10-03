@@ -3,10 +3,9 @@
 use rand::{Rng, RngExt};
 
 use super::Generator;
-use super::funding_flow::append_funding_flow;
-use crate::Operation;
 use crate::builder::ProgramBuilder;
 use crate::operation::ShutdownScriptVariant;
+use crate::{Operation, VariableType};
 
 /// Satoshi range for the closing transaction fee, which the closer pays out of
 /// its own output. Wide enough to cover the fee a target considers reasonable
@@ -45,15 +44,18 @@ fn accepted_shutdown_script(rng: &mut impl Rng) -> ShutdownScriptVariant {
     }
 }
 
-/// Generates a complete mutual close: open a channel, exchange `shutdown`, and
+/// Generates a mutual close over an existing channel: exchange `shutdown`, and
 /// negotiate the closing transaction with `closing_complete` and
 /// `closing_sig`, then mine it.
 ///
-/// The channel carries no HTLCs, so the close follows the `shutdown` exchange
-/// immediately, as BOLT 2 allows. The `closing_complete` is signed over the
-/// closing transaction its scripts, fee and locktime describe, so a target
-/// that verifies the signature accepts it and answers with its own
-/// `closing_sig`.
+/// The `channel_id` is reused from one already in scope rather than opened
+/// here, so this stays small and `GeneratorInsertionMutator` composes it onto a
+/// funding flow earlier in the program; with no channel in scope it falls back
+/// to a fresh id the target does not know, and the close is a no-op.
+///
+/// The `closing_complete` is signed over the closing transaction its scripts,
+/// fee and locktime describe, so a target that verifies the signature accepts
+/// it and answers with its own `closing_sig`.
 ///
 /// Assumes `option_simple_close` was negotiated: the executor echoes the
 /// target's own features in its `init`, so the flow reaches `closing_complete`
@@ -66,7 +68,7 @@ impl Generator for ChannelCloseGenerator {
     // closer and closee are the BOLT 2 field names.
     #[allow(clippy::similar_names)]
     fn generate(&self, builder: &mut ProgramBuilder, rng: &mut impl Rng) {
-        let channel = append_funding_flow(builder, rng);
+        let channel_id = builder.pick_variable(VariableType::ChannelId, rng);
 
         // Both sides name the script their close output is paid to. Ours goes
         // out in `shutdown` and comes back in `closing_complete`, so the same
@@ -77,7 +79,7 @@ impl Generator for ChannelCloseGenerator {
         );
         let sent_shutdown = builder.append(
             Operation::SendShutdown,
-            &[channel.channel_id, closer_scriptpubkey],
+            &[channel_id, closer_scriptpubkey],
         );
 
         // The counterparty's `shutdown` names the script it wants paying, so
@@ -95,7 +97,7 @@ impl Generator for ChannelCloseGenerator {
         builder.append(
             Operation::SendClosingComplete,
             &[
-                channel.channel_id,
+                channel_id,
                 closer_scriptpubkey,
                 closee_scriptpubkey,
                 fee_satoshis,

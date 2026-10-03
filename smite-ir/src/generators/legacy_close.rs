@@ -3,10 +3,9 @@
 use rand::{Rng, RngExt};
 
 use super::Generator;
-use super::funding_flow::append_funding_flow;
-use crate::Operation;
 use crate::builder::ProgramBuilder;
 use crate::operation::ShutdownScriptVariant;
+use crate::{Operation, VariableType};
 
 /// Satoshi range for the fee we propose for the closing transaction, which the
 /// funder pays out of its own output. Wide enough to cover the fee a target
@@ -28,9 +27,14 @@ const CLOSE_CONFIRMATIONS: std::ops::RangeInclusive<u8> = 6..=16;
 /// longer than 34 bytes, the version and push opcodes taking two of them.
 const MAX_ACCEPTED_ANYSEGWIT_PROGRAM_LEN: usize = 32;
 
-/// Generates a complete legacy mutual close: open a channel, exchange
+/// Generates a legacy mutual close over an existing channel: exchange
 /// `shutdown`, and negotiate the closing transaction's fee with
 /// `closing_signed`, then mine it.
+///
+/// The `channel_id` is reused from one already in scope rather than opened
+/// here, so this stays small and `GeneratorInsertionMutator` composes it onto a
+/// funding flow earlier in the program; with no channel in scope it falls back
+/// to a fresh id the target does not know, and the close is a no-op.
 ///
 /// Targets that do not negotiate `option_simple_close` close this way, with
 /// the funder, which is us, proposing the first fee. It offers a `fee_range`,
@@ -41,7 +45,7 @@ pub struct LegacyCloseGenerator;
 
 impl Generator for LegacyCloseGenerator {
     fn generate(&self, builder: &mut ProgramBuilder, rng: &mut impl Rng) {
-        let channel = append_funding_flow(builder, rng);
+        let channel_id = builder.pick_variable(VariableType::ChannelId, rng);
 
         // Both sides name the script their close output is paid to. Ours goes
         // out in `shutdown` and is what we sign the closing transaction over.
@@ -51,7 +55,7 @@ impl Generator for LegacyCloseGenerator {
         );
         let sent_shutdown = builder.append(
             Operation::SendShutdown,
-            &[channel.channel_id, local_scriptpubkey],
+            &[channel_id, local_scriptpubkey],
         );
 
         // The counterparty's `shutdown` names the script it wants paying.
@@ -69,7 +73,7 @@ impl Generator for LegacyCloseGenerator {
         builder.append(
             Operation::SendClosingSigned { malformation: None },
             &[
-                channel.channel_id,
+                channel_id,
                 local_scriptpubkey,
                 remote_scriptpubkey,
                 fee_satoshis,
@@ -80,7 +84,7 @@ impl Generator for LegacyCloseGenerator {
         builder.append(
             Operation::RecvClosingSigned,
             &[
-                channel.channel_id,
+                channel_id,
                 local_scriptpubkey,
                 remote_scriptpubkey,
                 fee_satoshis,

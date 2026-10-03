@@ -3,7 +3,6 @@
 use rand::Rng;
 
 use super::Generator;
-use super::funding_flow::append_funding_flow;
 use crate::builder::ProgramBuilder;
 use crate::{Operation, VariableType};
 
@@ -16,20 +15,24 @@ const NEXT_COMMITMENT_NUMBER: u64 = 1;
 /// `channel_ready` exchange: nothing has been revoked yet.
 const NEXT_REVOCATION_NUMBER: u64 = 0;
 
-/// Generates a complete reconnection flow: open a channel, drop the
-/// connection and dial the target again, then reestablish the channel over the
-/// new one.
+/// Generates a reconnection flow over an existing channel: drop the connection
+/// and dial the target again, then reestablish the channel over the new one.
 ///
-/// The commitment numbers describe a channel that has just become ready, which
-/// is the position `append_funding_flow` leaves it in, so the target has no
-/// reason to fail the channel and the flow reaches the state where it
-/// retransmits `channel_ready` and its own `channel_reestablish`.
+/// The `channel_id` is reused from one already in scope rather than opened here,
+/// so this stays small and `GeneratorInsertionMutator` composes it onto a
+/// funding flow earlier in the program; with no channel in scope it falls back
+/// to a fresh id the target does not know.
+///
+/// The commitment numbers describe a channel that has just become ready, the
+/// position a funding flow leaves it in, so the target has no reason to fail the
+/// channel and the flow reaches the state where it retransmits `channel_ready`
+/// and its own `channel_reestablish`.
 #[derive(Clone, Copy)]
 pub struct ReconnectGenerator;
 
 impl Generator for ReconnectGenerator {
     fn generate(&self, builder: &mut ProgramBuilder, rng: &mut impl Rng) {
-        let channel = append_funding_flow(builder, rng);
+        let channel_id = builder.pick_variable(VariableType::ChannelId, rng);
 
         // Drop the connection and dial again, which re-exchanges `init`.
         builder.append(Operation::Reconnect, &[]);
@@ -47,7 +50,7 @@ impl Generator for ReconnectGenerator {
         builder.append(
             Operation::SendChannelReestablish { malformation: None },
             &[
-                channel.channel_id,
+                channel_id,
                 next_commitment_number,
                 next_revocation_number,
                 my_current_per_commitment_point,
