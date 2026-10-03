@@ -975,7 +975,8 @@ fn any_generator_all_is_complete() {
             | AnyGenerator::GossipQuery(_)
             | AnyGenerator::AnnouncementSignatures(_)
             | AnyGenerator::SendError(_)
-            | AnyGenerator::SendWarning(_) => 17,
+            | AnyGenerator::SendWarning(_)
+            | AnyGenerator::BroadcastCommitment(_) => 18,
         }
     };
     assert_eq!(AnyGenerator::ALL.len(), entry_count(AnyGenerator::ALL[0]));

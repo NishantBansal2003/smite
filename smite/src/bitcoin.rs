@@ -477,6 +477,36 @@ impl BitcoinCli {
             .map_or(0, |info| info.confirmations)
     }
 
+    /// Returns `true` if `outpoint` is absent from the confirmed UTXO set:
+    /// `gettxout` with `include_mempool=false` returns an empty result both for
+    /// an output spent by a confirmed transaction and for one that never
+    /// existed. Unconfirmed spends are ignored, so a sweep still in the mempool
+    /// does not count as claimed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bitcoin-cli gettxout` fails to execute.
+    #[must_use]
+    pub fn is_output_spent(&self, outpoint: OutPoint) -> bool {
+        let out = self
+            .run()
+            .arg("gettxout")
+            .arg(outpoint.txid.to_string())
+            .arg(outpoint.vout.to_string())
+            // include_mempool = false: consult only confirmed chain state.
+            .arg("false")
+            .output()
+            .expect("bitcoin-cli gettxout should not fail");
+        assert!(
+            out.status.success(),
+            "bitcoin-cli gettxout failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // An unspent, confirmed output prints a JSON object; a spent or unknown
+        // one prints nothing (an empty, whitespace-only response).
+        out.stdout.iter().all(u8::is_ascii_whitespace)
+    }
+
     /// Returns the position of the confirmed transaction with the given txid,
     /// or `None` if it is unconfirmed (in the mempool) or unknown to the node
     /// (e.g. not broadcast yet).

@@ -21,8 +21,9 @@ use smite::bolt::{
     UpdateFulfillHtlcTlvs, Warning, WireFormat,
 };
 use smite::channel_tx::{
-    ChannelConfig, ChannelPartyConfig, ChannelState, FundingTransaction, HolderIdentity, Htlc,
-    PendingHtlcUpdate, Side, build_funding_transaction, per_commitment_secret,
+    ChannelConfig, ChannelPartyConfig, ChannelState, FundingTransaction, HolderCommitmentSig,
+    HolderIdentity, Htlc, PendingHtlcUpdate, Side, build_funding_transaction,
+    per_commitment_secret,
 };
 use smite::noise::{ConnectionError, NoiseConnection};
 use smite::onion::{HopPayload, OnionBuilder};
@@ -33,7 +34,7 @@ use smite::pending_channel::{KeyOrigin, PendingChannel};
 use smite::violation::Violation;
 
 use super::targets::TargetRpc;
-use smite_ir::operation::AcceptChannelField;
+use smite_ir::operation::{AcceptChannelField, CommitmentSource};
 use smite_ir::{Malformation, Operation, Program, Variable, VariableType};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
@@ -115,6 +116,12 @@ pub trait BitcoinRpc {
     /// Returns the confirmed block position of the transaction with the given
     /// txid, or `None` if it is unconfirmed or unknown to the node.
     fn get_transaction_block_position(&mut self, txid: Txid) -> Option<TxBlockPosition>;
+
+    /// Returns `true` if `outpoint` is absent from the confirmed UTXO set,
+    /// i.e. it has been spent by a confirmed transaction or never existed.
+    /// Unconfirmed spends do not count: only confirmed state is consulted.
+    #[must_use]
+    fn is_output_spent(&mut self, outpoint: OutPoint) -> bool;
 }
 
 impl BitcoinRpc for BitcoinCli {
@@ -144,6 +151,10 @@ impl BitcoinRpc for BitcoinCli {
 
     fn get_transaction_block_position(&mut self, txid: Txid) -> Option<TxBlockPosition> {
         BitcoinCli::get_transaction_block_position(self, txid)
+    }
+
+    fn is_output_spent(&mut self, outpoint: OutPoint) -> bool {
+        BitcoinCli::is_output_spent(self, outpoint)
     }
 }
 
@@ -349,6 +360,20 @@ pub struct Executor<C, B, R> {
     /// already-in-flight `channel_ready` is ignored rather than reported as an
     /// unknown-channel violation.
     closed_channels: HashSet<ChannelId>,
+    /// Payment preimages learnt during execution, keyed by their payment hash,
+    /// so received-HTLC outputs can be swept on-chain after a force close.
+    known_preimages: HashMap<[u8; 32], [u8; 32]>,
+    /// Holder commitments we broadcast on-chain, checked at scenario end to
+    /// confirm the target recovered every output it was owed.
+    broadcast_commitments: Vec<BroadcastCommitmentRecord>,
+}
+
+/// A holder commitment we put on-chain, with the outputs the target must sweep.
+struct BroadcastCommitmentRecord {
+    /// Txid of the broadcast commitment transaction.
+    txid: Txid,
+    /// Output indices on that transaction the target was entitled to claim.
+    target_outputs: Vec<u32>,
 }
 
 impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
@@ -377,12 +402,45 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             mined_txids: HashSet::new(),
             gossip: GossipState::default(),
             closed_channels: HashSet::new(),
+            known_preimages: HashMap::new(),
+            broadcast_commitments: Vec::new(),
         }
     }
 
     /// Returns a mutable reference to the underlying connection.
     pub fn conn_mut(&mut self) -> &mut C {
         &mut self.conn
+    }
+
+    /// Checks, for each holder commitment we broadcast, that the target claimed
+    /// every output it was owed once the commitment confirmed.
+    ///
+    /// Consults only confirmed chain state and concludes: it mines nothing and
+    /// waits for nothing, so maturing timelocks and giving the target time to
+    /// sweep are the program's responsibility. A commitment that never confirmed
+    /// is skipped. An output the target was entitled to but left in the confirmed
+    /// UTXO set means it lost funds it should have recovered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Violation::UnclaimedOutput`] for the first such output.
+    pub fn verify_settlement(&mut self) -> Result<(), Violation> {
+        let records = std::mem::take(&mut self.broadcast_commitments);
+        for record in records {
+            if self.bitcoin_cli.get_transaction_confirmations(record.txid) == 0 {
+                continue;
+            }
+            for vout in record.target_outputs {
+                let outpoint = OutPoint {
+                    txid: record.txid,
+                    vout,
+                };
+                if !self.bitcoin_cli.is_output_spent(outpoint) {
+                    return Err(Violation::UnclaimedOutput(record.txid, vout));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` if `gossip_queries` was negotiated, without which a
@@ -495,9 +553,11 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
 
                 Operation::DerivePaymentHash => {
                     let preimage = resolve_payment_preimage(&variables, instr.inputs[0]);
-                    Some(Variable::PaymentHash(
-                        Sha256::hash(&preimage).to_byte_array(),
-                    ))
+                    let payment_hash = Sha256::hash(&preimage).to_byte_array();
+                    // Remember the preimage so a received HTLC against this hash
+                    // can be swept on-chain after a force close.
+                    self.known_preimages.insert(payment_hash, preimage);
+                    Some(Variable::PaymentHash(payment_hash))
                 }
 
                 Operation::ExtractAcceptChannel(field) => {
@@ -656,6 +716,11 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &instr.inputs,
                         &mut self.channel_states,
                     );
+                    // Revealing a preimage to the target also lets us sweep the
+                    // matching received HTLC on-chain after a force close.
+                    let payment_hash = Sha256::hash(&fulfill.payment_preimage).to_byte_array();
+                    self.known_preimages
+                        .insert(payment_hash, fulfill.payment_preimage);
                     let encoded = Message::UpdateFulfillHtlc(fulfill).encode();
                     log::debug!(
                         "[{:?}] SendUpdateFulfillHtlc: {} bytes",
@@ -963,6 +1028,51 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         encoded.len()
                     );
                     self.conn.send_message(&encoded)?;
+                    None
+                }
+
+                Operation::BroadcastCommitment {
+                    source,
+                    sweep_htlcs,
+                } => {
+                    let channel_id = resolve_channel_id(&variables, instr.inputs[0]);
+                    if let Some(plan) = plan_commitment_broadcast(
+                        &self.channel_states,
+                        &self.known_preimages,
+                        channel_id,
+                        *source,
+                        *sweep_htlcs,
+                    ) {
+                        log::debug!(
+                            "[{:?}] BroadcastCommitment: {} on {channel_id}, {} htlc sweep(s)",
+                            start.elapsed(),
+                            plan.record.txid,
+                            plan.htlc_txs.len(),
+                        );
+                        // Broadcast the commitment first, then any HTLC-success
+                        // sweeps that spend its outputs.
+                        for tx in std::iter::once(&plan.commitment_tx).chain(plan.htlc_txs.iter()) {
+                            let txid = tx.compute_txid();
+                            if let Some(hex) = self.bitcoin_cli.sign_and_broadcast_tx(tx)
+                                && !self.private_mempool.iter().any(|(t, _)| *t == txid)
+                            {
+                                self.private_mempool.push((txid, hex));
+                            }
+                            self.unmined_txids.insert(txid);
+                        }
+                        self.broadcast_commitments.push(plan.record);
+
+                        // The funding output is now spent: the channel is
+                        // force-closed, so stop tracking it and remember it as
+                        // closed, like a cooperative close.
+                        self.channel_states.remove(&channel_id);
+                        self.closed_channels.insert(channel_id);
+                    } else {
+                        log::debug!(
+                            "[{:?}] BroadcastCommitment: no broadcastable commitment on {channel_id}",
+                            start.elapsed(),
+                        );
+                    }
                     None
                 }
 
@@ -3344,10 +3454,16 @@ fn record_recv_funding_signed(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     funding_signed: &FundingSigned,
 ) {
-    channel_states
+    let state = channel_states
         .get_mut(&funding_signed.channel_id)
-        .expect("FundingSignedOracle guaranteed this channel_id exists")
-        .funding_signed_received = true;
+        .expect("FundingSignedOracle guaranteed this channel_id exists");
+    state.funding_signed_received = true;
+    // The `funding_signed` signature is the counterparty's signature on the
+    // holder's initial commitment, retained so that commitment can be broadcast.
+    state.set_holder_commitment_sig(HolderCommitmentSig {
+        commitment_sig: funding_signed.signature,
+        htlc_sigs: Vec::new(),
+    });
 }
 
 /// Fails a sent-to channel while retaining any replies that may already be in flight.
@@ -3377,6 +3493,109 @@ fn record_send_error(
             closed_channels.insert(channel_id);
         }
     }
+}
+
+/// A planned commitment force close: the transactions to put on-chain and the
+/// record of outputs the target must later be shown to have claimed.
+struct CommitmentBroadcastPlan {
+    /// The fully-witnessed holder commitment transaction.
+    commitment_tx: bitcoin::Transaction,
+    /// HTLC-success transactions sweeping received HTLCs whose preimage we hold.
+    htlc_txs: Vec<bitcoin::Transaction>,
+    /// Settlement record checked at scenario end.
+    record: BroadcastCommitmentRecord,
+}
+
+/// Plans a holder-commitment force close on `channel_id`: selects the commitment
+/// named by `source`, assembles it with any requested HTLC-success sweeps, and
+/// computes the outputs the target is entitled to claim. Returns `None` when the
+/// channel is unknown or the selected commitment is unavailable.
+fn plan_commitment_broadcast(
+    channel_states: &HashMap<ChannelId, ChannelState>,
+    known_preimages: &HashMap<[u8; 32], [u8; 32]>,
+    channel_id: ChannelId,
+    source: CommitmentSource,
+    sweep_htlcs: bool,
+) -> Option<CommitmentBroadcastPlan> {
+    let state = channel_states.get(&channel_id)?;
+    let revoked = matches!(source, CommitmentSource::Revoked(_));
+    let (commitment_state, sig) = match source {
+        CommitmentSource::Current => state.current_holder_commitment()?,
+        CommitmentSource::Revoked(index) => {
+            let count = state.revoked_holder_commitment_count();
+            if count == 0 {
+                return None;
+            }
+            state.revoked_holder_commitment(index as usize % count)?
+        }
+    };
+
+    let broadcast = state
+        .config
+        .build_broadcast_commitment(commitment_state, &state.holder, sig);
+    let txid = broadcast.tx.compute_txid();
+
+    let mut htlc_txs = Vec::new();
+    let mut target_outputs = Vec::new();
+
+    if revoked {
+        // The target sweeps a revoked commitment wholesale with the revocation
+        // key: its `to_local` (the penalty) and every HTLC output. `to_remote`
+        // is trivially the target's and is not checked.
+        if let Some(vout) = broadcast.to_local_vout {
+            target_outputs.push(vout);
+        }
+        target_outputs.extend(broadcast.htlcs.iter().map(|htlc| htlc.vout));
+    } else {
+        // On a current commitment, sweep received HTLCs whose preimage we hold,
+        // revealing the preimage on-chain.
+        let mut swept_hashes = HashSet::new();
+        if sweep_htlcs {
+            for htlc in &broadcast.htlcs {
+                if htlc.offered_by_holder {
+                    continue;
+                }
+                let Some(preimage) = known_preimages.get(&htlc.htlc.payment_hash) else {
+                    continue;
+                };
+                if let Some(tx) = state.config.build_htlc_success_tx(
+                    commitment_state,
+                    &state.holder,
+                    sig,
+                    htlc.vout,
+                    preimage,
+                ) {
+                    htlc_txs.push(tx);
+                    swept_hashes.insert(htlc.htlc.payment_hash);
+                }
+            }
+        }
+
+        // The target must not lose money on either HTLC leg: a forward HTLC we
+        // offered it becomes claimable once we reveal the preimage, while a
+        // received HTLC we leave unclaimed is reclaimed by the target at its
+        // timeout. `to_local` is ours on a current commitment, `to_remote` the
+        // target's trivially; neither is checked.
+        for htlc in &broadcast.htlcs {
+            let target_entitled = if htlc.offered_by_holder {
+                swept_hashes.contains(&htlc.htlc.payment_hash)
+            } else {
+                !swept_hashes.contains(&htlc.htlc.payment_hash)
+            };
+            if target_entitled {
+                target_outputs.push(htlc.vout);
+            }
+        }
+    }
+
+    Some(CommitmentBroadcastPlan {
+        commitment_tx: broadcast.tx,
+        htlc_txs,
+        record: BroadcastCommitmentRecord {
+            txid,
+            target_outputs,
+        },
+    })
 }
 
 /// Records a received `channel_ready`'s `second_per_commitment_point` as the
@@ -3679,6 +3898,10 @@ fn record_recv_commitment_signed(
     };
 
     let holder_side = state.holder.side;
+    // The holder commitment the counterparty has signed so far is about to be
+    // superseded; retain it with its signatures so it can be broadcast as a
+    // revoked commitment.
+    state.snapshot_revoked_holder_commitment();
     state.apply_pending_htlc_updates(holder_side)?;
     state
         .commitments
@@ -3703,6 +3926,13 @@ fn record_recv_commitment_signed(
         )
         .into());
     }
+
+    // Retain the counterparty's signatures for the now-current holder
+    // commitment so it can be broadcast on-chain.
+    state.set_holder_commitment_sig(HolderCommitmentSig {
+        commitment_sig: commitment_signed.signature,
+        htlc_sigs: commitment_signed.htlc_signatures.clone(),
+    });
 
     // A `revoke_and_ack` we sent before owing one reaches the counterparty
     // after this commitment, which it takes as revoking.

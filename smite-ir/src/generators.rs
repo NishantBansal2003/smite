@@ -6,6 +6,7 @@
 //! `ProgramBuilder`.
 
 mod announcement_signatures;
+mod broadcast_commitment;
 mod channel_announcement;
 mod channel_close;
 mod channel_ready;
@@ -23,6 +24,7 @@ mod update_fee;
 mod warning;
 
 pub use announcement_signatures::AnnouncementSignaturesGenerator;
+pub use broadcast_commitment::BroadcastCommitmentGenerator;
 pub use channel_announcement::ChannelAnnouncementGenerator;
 pub use channel_close::ChannelCloseGenerator;
 pub use channel_ready::ChannelReadyGenerator;
@@ -69,6 +71,7 @@ pub enum AnyGenerator {
     AnnouncementSignatures(AnnouncementSignaturesGenerator),
     SendError(SendErrorGenerator),
     SendWarning(SendWarningGenerator),
+    BroadcastCommitment(BroadcastCommitmentGenerator),
 }
 
 impl AnyGenerator {
@@ -95,6 +98,7 @@ impl AnyGenerator {
         Self::AnnouncementSignatures(AnnouncementSignaturesGenerator),
         Self::SendError(SendErrorGenerator),
         Self::SendWarning(SendWarningGenerator),
+        Self::BroadcastCommitment(BroadcastCommitmentGenerator),
     ];
 }
 
@@ -117,6 +121,7 @@ impl Generator for AnyGenerator {
             Self::AnnouncementSignatures(generator) => generator.generate(builder, rng),
             Self::SendError(generator) => generator.generate(builder, rng),
             Self::SendWarning(generator) => generator.generate(builder, rng),
+            Self::BroadcastCommitment(generator) => generator.generate(builder, rng),
         }
     }
 }

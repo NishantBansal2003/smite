@@ -178,6 +178,7 @@ pub struct ChannelHtlcUpdates {
 ///
 /// Each side has its own commitment state, so the commitment number, fee rate,
 /// and balances may differ until both sides have caught up.
+#[derive(Clone)]
 pub struct CommitmentState {
     /// Side whose commitment transaction this state is for.
     pub local_side: Side,
@@ -210,6 +211,53 @@ impl CommitmentState {
             Side::Acceptor => &mut self.acceptor_balance_msat,
         }
     }
+}
+
+/// The counterparty's signatures on the holder's commitment transaction,
+/// retained so the holder can put that commitment on-chain: broadcasting a
+/// commitment spends the 2-of-2 funding output, which needs both parties'
+/// signatures.
+#[derive(Clone)]
+pub struct HolderCommitmentSig {
+    /// Counterparty signature on the commitment's funding input.
+    pub commitment_sig: Signature,
+    /// Counterparty signatures on each second-stage HTLC transaction, in
+    /// commitment-output order.
+    pub htlc_sigs: Vec<Signature>,
+}
+
+/// A holder commitment superseded by a later one, retained with the
+/// counterparty's signatures so it can be broadcast as a revoked commitment.
+#[derive(Clone)]
+pub struct SignedHolderCommitment {
+    /// The holder commitment state as it was before being superseded.
+    pub state: CommitmentState,
+    /// The counterparty's signatures for that commitment.
+    pub sig: HolderCommitmentSig,
+}
+
+/// A holder commitment transaction assembled for broadcast, with its outputs
+/// classified so the caller can tell which belong to the holder, which to the
+/// counterparty, and which carry HTLCs.
+pub struct BroadcastCommitment {
+    /// The fully-witnessed commitment transaction, ready to broadcast.
+    pub tx: Transaction,
+    /// Output index of the holder's `to_local` output, if it is above dust.
+    pub to_local_vout: Option<u32>,
+    /// Output index of the counterparty's `to_remote` output, if above dust.
+    pub to_remote_vout: Option<u32>,
+    /// Non-dust HTLC outputs on the commitment.
+    pub htlcs: Vec<CommitmentHtlcOutput>,
+}
+
+/// A non-dust HTLC output on a broadcast commitment.
+pub struct CommitmentHtlcOutput {
+    /// Output index in the commitment transaction.
+    pub vout: u32,
+    /// Whether the holder offered this HTLC (otherwise the counterparty did).
+    pub offered_by_holder: bool,
+    /// The HTLC this output corresponds to.
+    pub htlc: Htlc,
 }
 
 /// State of both sides' commitments.
@@ -369,6 +417,13 @@ pub struct ChannelState {
     /// the correct value is only known at runtime, so no IR parameter can
     /// supply it.
     pub counterparty_last_revealed_secret: Option<[u8; 32]>,
+    /// Counterparty signatures for the current holder commitment, retained so
+    /// it can be broadcast on-chain. `None` until the first `commitment_signed`.
+    pub holder_commitment_sig: Option<HolderCommitmentSig>,
+    /// Holder commitments superseded by later ones, retained with the
+    /// counterparty's signatures so a revoked commitment can be broadcast,
+    /// oldest first.
+    pub revoked_holder_commitments: Vec<SignedHolderCommitment>,
 }
 
 impl Side {
@@ -417,7 +472,53 @@ impl ChannelState {
             alternative_holder_points: Vec::new(),
             unowed_revocation_point: None,
             counterparty_last_revealed_secret: None,
+            holder_commitment_sig: None,
+            revoked_holder_commitments: Vec::new(),
         }
+    }
+
+    /// Records the counterparty's signatures for the current holder commitment,
+    /// overwriting any previously stored for it.
+    pub fn set_holder_commitment_sig(&mut self, sig: HolderCommitmentSig) {
+        self.holder_commitment_sig = Some(sig);
+    }
+
+    /// Snapshots the current holder commitment and its signatures as revoked
+    /// before the holder advances to the next one. Does nothing if the current
+    /// commitment was never signed by the counterparty.
+    pub fn snapshot_revoked_holder_commitment(&mut self) {
+        if let Some(sig) = self.holder_commitment_sig.clone() {
+            let state = self.holder_commitment_state().clone();
+            self.revoked_holder_commitments
+                .push(SignedHolderCommitment { state, sig });
+        }
+    }
+
+    /// Returns the current holder commitment and its counterparty signatures,
+    /// or `None` if the counterparty has not signed it yet.
+    #[must_use]
+    pub fn current_holder_commitment(&self) -> Option<(&CommitmentState, &HolderCommitmentSig)> {
+        Some((
+            self.holder_commitment_state(),
+            self.holder_commitment_sig.as_ref()?,
+        ))
+    }
+
+    /// Returns the revoked holder commitment at `index` (oldest first) and its
+    /// counterparty signatures, or `None` if fewer are retained.
+    #[must_use]
+    pub fn revoked_holder_commitment(
+        &self,
+        index: usize,
+    ) -> Option<(&CommitmentState, &HolderCommitmentSig)> {
+        let snapshot = self.revoked_holder_commitments.get(index)?;
+        Some((&snapshot.state, &snapshot.sig))
+    }
+
+    /// Returns the number of retained revoked holder commitments.
+    #[must_use]
+    pub fn revoked_holder_commitment_count(&self) -> usize {
+        self.revoked_holder_commitments.len()
     }
 
     /// Returns the state of the holder's commitment.
@@ -822,6 +923,161 @@ impl ChannelConfig {
 
         let htlc_txs = self.build_htlc_txs(&commitment);
         self.verify_htlc_sigs(&commitment, &htlc_txs, htlc_sigs)
+    }
+
+    /// Assembles the holder's commitment transaction with a fully-witnessed
+    /// funding input, ready to broadcast, and classifies its outputs.
+    ///
+    /// `sig` must be the counterparty's signatures for `state` (the commitment
+    /// `state` describes); the holder's own signature is produced here.
+    #[must_use]
+    pub fn build_broadcast_commitment(
+        &self,
+        state: &CommitmentState,
+        holder: &HolderIdentity,
+        sig: &HolderCommitmentSig,
+    ) -> BroadcastCommitment {
+        let commitment = self.build_commitment_tx(state);
+        let our_sig = self.sign_commitment_tx(&commitment, &holder.funding_privkey);
+
+        let mut tx = commitment.tx.clone();
+        tx.input[0].witness = self.funding_input_witness(holder, &our_sig, &sig.commitment_sig);
+
+        // Recompute the holder's `to_local` and the counterparty's `to_remote`
+        // scripts so each can be located among the sorted outputs.
+        let anchor = self.channel_type.supports_feature(Features::OPTION_ANCHORS);
+        let remote = self.party(state.local_side.other());
+        let to_local_spk = build_revocable_scriptpubkey(
+            &commitment.keys.local_delayedpubkey,
+            &commitment.keys.revocationpubkey,
+            remote.to_self_delay,
+        );
+        let to_remote_spk = build_to_remote_scriptpubkey(&remote.payment_basepoint, anchor);
+        let find = |spk: &ScriptBuf| {
+            tx.output
+                .iter()
+                .position(|output| &output.script_pubkey == spk)
+                .and_then(|vout| u32::try_from(vout).ok())
+        };
+        let to_local_vout = find(&to_local_spk);
+        let to_remote_vout = find(&to_remote_spk);
+
+        let htlcs = commitment
+            .nondust_htlcs
+            .iter()
+            .map(|nondust| CommitmentHtlcOutput {
+                vout: nondust.vout,
+                offered_by_holder: nondust.offered,
+                htlc: nondust.htlc,
+            })
+            .collect();
+
+        BroadcastCommitment {
+            tx,
+            to_local_vout,
+            to_remote_vout,
+            htlcs,
+        }
+    }
+
+    /// Assembles the second-stage HTLC-success transaction that claims the
+    /// received-HTLC output at `vout` of the holder's commitment for `state`,
+    /// using `preimage`. Returns `None` if `vout` is not a received-HTLC output
+    /// of that commitment or its signature is missing.
+    #[must_use]
+    pub fn build_htlc_success_tx(
+        &self,
+        state: &CommitmentState,
+        holder: &HolderIdentity,
+        sig: &HolderCommitmentSig,
+        vout: u32,
+        preimage: &[u8; 32],
+    ) -> Option<Transaction> {
+        let commitment = self.build_commitment_tx(state);
+        let index = commitment
+            .nondust_htlcs
+            .iter()
+            .position(|nondust| nondust.vout == vout)?;
+        let nondust = commitment.nondust_htlcs[index];
+        // Only received HTLCs are claimed with a preimage on the holder's own
+        // commitment; offered HTLCs are the counterparty's to claim.
+        if nondust.offered {
+            return None;
+        }
+
+        let their_sig = sig.htlc_sigs.get(index)?;
+        let htlc_txs = self.build_htlc_txs(&commitment);
+        let our_sig = self.sign_htlc_txs(&commitment, &htlc_txs, holder)[index];
+
+        let anchor = self.channel_type.supports_feature(Features::OPTION_ANCHORS);
+        let htlc_witness_script =
+            build_htlc_witness_script(&nondust.htlc, &commitment.keys, nondust.offered, anchor);
+
+        let their_sig_bytes = bitcoin::ecdsa::Signature {
+            signature: *their_sig,
+            sighash_type: remote_htlc_sighash_type(anchor),
+        }
+        .serialize()
+        .to_vec();
+        let our_sig_bytes = bitcoin::ecdsa::Signature {
+            signature: our_sig,
+            sighash_type: EcdsaSighashType::All,
+        }
+        .serialize()
+        .to_vec();
+
+        // BOLT 3 received-HTLC success witness:
+        // `0 <remotehtlcsig> <localhtlcsig> <payment_preimage> <witness_script>`.
+        let witness = Witness::from_slice(&[
+            Vec::new(),
+            their_sig_bytes,
+            our_sig_bytes,
+            preimage.to_vec(),
+            htlc_witness_script.to_bytes(),
+        ]);
+        let mut htlc_tx = htlc_txs[index].tx.clone();
+        htlc_tx.input[0].witness = witness;
+        Some(htlc_tx)
+    }
+
+    /// Assembles the 2-of-2 funding-input witness spending to the holder's
+    /// commitment, ordering the signatures to match the witness script's
+    /// lexicographically sorted public keys.
+    fn funding_input_witness(
+        &self,
+        holder: &HolderIdentity,
+        our_sig: &Signature,
+        their_sig: &Signature,
+    ) -> Witness {
+        let our_key = self.party(holder.side).funding_pubkey.serialize();
+        let their_key = self.party(holder.side.other()).funding_pubkey.serialize();
+
+        let our_sig_bytes = bitcoin::ecdsa::Signature {
+            signature: *our_sig,
+            sighash_type: EcdsaSighashType::All,
+        }
+        .serialize()
+        .to_vec();
+        let their_sig_bytes = bitcoin::ecdsa::Signature {
+            signature: *their_sig,
+            sighash_type: EcdsaSighashType::All,
+        }
+        .serialize()
+        .to_vec();
+
+        let witness_script = build_funding_witness_script(
+            &self.opener.funding_pubkey,
+            &self.acceptor.funding_pubkey,
+        );
+
+        let (first, second) = if our_key < their_key {
+            (our_sig_bytes, their_sig_bytes)
+        } else {
+            (their_sig_bytes, our_sig_bytes)
+        };
+
+        // Leading empty element satisfies `OP_CHECKMULTISIG`'s extra-pop quirk.
+        Witness::from_slice(&[Vec::new(), first, second, witness_script.to_bytes()])
     }
 
     /// Builds the signatures for the holder's own commitment transaction and
@@ -1671,6 +1927,16 @@ pub fn per_commitment_secret(seed: &[u8; 32], commitment_number: u64) -> [u8; 32
         }
     }
     secret
+}
+
+/// Returns the sighash type the counterparty uses to sign a second-stage HTLC
+/// transaction, matching [`build_htlc_sighash`] for the remote signer.
+fn remote_htlc_sighash_type(anchor: bool) -> EcdsaSighashType {
+    if anchor {
+        EcdsaSighashType::SinglePlusAnyoneCanPay
+    } else {
+        EcdsaSighashType::All
+    }
 }
 
 /// Signs a sighash with the given private key.

@@ -151,6 +151,21 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
             return ScenarioResult::Fail(Violation::Crashed.to_string());
         }
 
+        // Confirm the target recovered every output it was owed from any
+        // commitment we broadcast. This is a passive lookup of confirmed chain
+        // state; the program is responsible for mining and timing.
+        if let Err(v) = self.executor.verify_settlement() {
+            let violation = v.to_string();
+            if T::is_violation_known(&violation) {
+                log::debug!(
+                    "[{:?}] suppressed known settlement violation: {violation}",
+                    start.elapsed(),
+                );
+            } else {
+                return ScenarioResult::Fail(violation);
+            }
+        }
+
         ScenarioResult::Ok
     }
 }

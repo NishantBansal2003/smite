@@ -558,6 +558,32 @@ pub enum Operation {
     ///
     /// Input: `FundingTransaction`.
     LookupShortChannelId,
+    /// Broadcast the holder's own commitment transaction on-chain, force-closing
+    /// the channel, then optionally sweep received HTLCs whose preimage we hold
+    /// (revealing the preimage on-chain so the counterparty can claim the
+    /// matching forwarded HTLC). Builds nothing and produces no variable when
+    /// the channel is unknown or its commitment is unsigned.
+    ///
+    /// Inputs (1):
+    ///   0: `channel_id` (`ChannelId`)
+    BroadcastCommitment {
+        /// Which holder commitment to broadcast.
+        source: CommitmentSource,
+        /// Whether to also broadcast HTLC-success transactions for received
+        /// HTLCs whose preimage we hold.
+        sweep_htlcs: bool,
+    },
+}
+
+/// Selects which holder commitment [`Operation::BroadcastCommitment`] puts
+/// on-chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CommitmentSource {
+    /// The current holder commitment.
+    Current,
+    /// A revoked holder commitment, selected by its index into the retained
+    /// revoked set (oldest first) and clamped to what exists at execution time.
+    Revoked(u32),
 }
 
 /// A BOLT 2 compliant `upfront_shutdown_script` template.
@@ -952,6 +978,19 @@ impl fmt::Display for Operation {
             Self::MineBlocks(v) => write!(f, "MineBlocks({v})"),
             Self::BroadcastTransaction => write!(f, "BroadcastTransaction"),
             Self::LookupShortChannelId => write!(f, "LookupShortChannelId"),
+            Self::BroadcastCommitment {
+                source,
+                sweep_htlcs,
+            } => {
+                let source = match source {
+                    CommitmentSource::Current => "current".to_string(),
+                    CommitmentSource::Revoked(index) => format!("revoked({index})"),
+                };
+                write!(
+                    f,
+                    "BroadcastCommitment{{source={source}, sweep_htlcs={sweep_htlcs}}}"
+                )
+            }
         }
     }
 }
@@ -1023,7 +1062,8 @@ impl Operation {
             | Self::SendError
             | Self::SendWarning
             | Self::MineBlocks(_)
-            | Self::BroadcastTransaction => None,
+            | Self::BroadcastTransaction
+            | Self::BroadcastCommitment { .. } => None,
             Self::SendOpenChannel => Some(VariableType::SentOpenChannel),
             Self::SendFundingCreated { .. } => Some(VariableType::SentFundingCreated),
             Self::SendShutdown => Some(VariableType::SentShutdown),
@@ -1266,6 +1306,7 @@ impl Operation {
             Self::BroadcastTransaction | Self::LookupShortChannelId => {
                 vec![VariableType::FundingTransaction]
             }
+            Self::BroadcastCommitment { .. } => vec![VariableType::ChannelId],
         }
     }
 
@@ -1341,6 +1382,7 @@ impl Operation {
             | Self::RecvChannelReady
             | Self::MineBlocks(_)
             | Self::BroadcastTransaction
+            | Self::BroadcastCommitment { .. }
             | Self::LookupShortChannelId => vec![],
 
             Self::RecvAcceptChannel => AcceptChannelField::ALL
@@ -1420,7 +1462,8 @@ impl Operation {
             | Self::RecvFundingSigned
             | Self::RecvChannelReady
             | Self::MineBlocks(_)
-            | Self::BroadcastTransaction => true,
+            | Self::BroadcastTransaction
+            | Self::BroadcastCommitment { .. } => true,
         }
     }
 
@@ -1506,6 +1549,7 @@ impl Operation {
             | Self::RecvChannelReady
             | Self::MineBlocks(_)
             | Self::BroadcastTransaction
+            | Self::BroadcastCommitment { .. }
             | Self::LookupShortChannelId => false,
         }
     }
@@ -1589,6 +1633,7 @@ impl Operation {
             | Self::RecvFundingSigned
             | Self::RecvChannelReady
             | Self::BroadcastTransaction
+            | Self::BroadcastCommitment { .. }
             | Self::LookupShortChannelId => false,
         }
     }

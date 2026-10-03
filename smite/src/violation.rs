@@ -9,6 +9,7 @@
 //! mutator-produced invalid commitments, undecodable harness input).
 
 use crate::bolt::{ChannelId, TemporaryChannelId};
+use bitcoin::Txid;
 
 /// A detected misbehavior of the target under test.
 #[derive(Debug, thiserror::Error)]
@@ -59,4 +60,11 @@ pub enum Violation {
     /// i.e. one for which no state was ever established.
     #[error("unknown channel: no tracked state for channel_id {0}")]
     UnknownChannel(ChannelId),
+
+    /// We broadcast a holder commitment on-chain and, after it confirmed, the
+    /// target left unspent an output it was entitled to claim: its `to_local`
+    /// on a revoked commitment (the penalty path), or an HTLC output it was
+    /// owed. The target lost funds it should have recovered.
+    #[error("unclaimed settlement output {1} of broadcast commitment {0}")]
+    UnclaimedOutput(Txid, u32),
 }

@@ -233,6 +233,7 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) -> bool {
         | Operation::RecvFundingSigned
         | Operation::RecvChannelReady
         | Operation::BroadcastTransaction
+        | Operation::BroadcastCommitment { .. }
         | Operation::LookupShortChannelId => {
             unreachable!("is_param_mutable returned true for {op:?}")
         }
