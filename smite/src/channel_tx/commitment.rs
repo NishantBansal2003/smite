@@ -521,6 +521,18 @@ impl ChannelState {
         self.revoked_holder_commitments.len()
     }
 
+    /// Returns the most recently revoked holder commitment and its counterparty
+    /// signatures — the last completed commitment dance — or `None` if none are
+    /// retained.
+    #[must_use]
+    pub fn last_revoked_holder_commitment(
+        &self,
+    ) -> Option<(&CommitmentState, &HolderCommitmentSig)> {
+        self.revoked_holder_commitments
+            .last()
+            .map(|snapshot| (&snapshot.state, &snapshot.sig))
+    }
+
     /// Returns the state of the holder's commitment.
     #[must_use]
     pub fn holder_commitment_state(&self) -> &CommitmentState {
@@ -911,7 +923,28 @@ impl ChannelConfig {
         commitment_sig: &Signature,
         htlc_sigs: &[Signature],
     ) -> bool {
-        let state = commitments.state(holder.side);
+        self.verify_counterparty_signature_for_state(
+            commitments.state(holder.side),
+            holder,
+            commitment_sig,
+            htlc_sigs,
+        )
+    }
+
+    /// Like [`Self::verify_counterparty_signature`], but verifies against an
+    /// explicit holder commitment `state` rather than the current one.
+    ///
+    /// Used to recognize a `commitment_signed` the counterparty retransmits for
+    /// an earlier holder commitment after a reconnect, when our own state has
+    /// since advanced past it.
+    #[must_use]
+    pub fn verify_counterparty_signature_for_state(
+        &self,
+        state: &CommitmentState,
+        holder: &HolderIdentity,
+        commitment_sig: &Signature,
+        htlc_sigs: &[Signature],
+    ) -> bool {
         let commitment = self.build_commitment_tx(state);
         if !self.verify_commitment_sig(
             &commitment,
@@ -1033,6 +1066,74 @@ impl ChannelConfig {
             their_sig_bytes,
             our_sig_bytes,
             preimage.to_vec(),
+            htlc_witness_script.to_bytes(),
+        ]);
+        let mut htlc_tx = htlc_txs[index].tx.clone();
+        htlc_tx.input[0].witness = witness;
+        Some(htlc_tx)
+    }
+
+    /// Builds the second-stage HTLC-timeout transaction spending the holder's
+    /// own offered HTLC output at `vout` on the commitment `state` describes,
+    /// fully witnessed, ready to broadcast. `None` if `vout` is not a non-dust
+    /// **offered** HTLC output (a received HTLC is claimed with a preimage via
+    /// [`Self::build_htlc_success_tx`], not a timeout).
+    ///
+    /// The transaction carries the HTLC's `cltv_expiry` as its `nLocktime`
+    /// (`build_htlc_txs` sets it), so it is rejected by the mempool until that
+    /// height — the timeout path only becomes spendable then. Used to model the
+    /// counterparty reclaiming an HTLC the target failed to claim: if it
+    /// confirms, the target lost that output.
+    #[must_use]
+    pub fn build_htlc_timeout_tx(
+        &self,
+        state: &CommitmentState,
+        holder: &HolderIdentity,
+        sig: &HolderCommitmentSig,
+        vout: u32,
+    ) -> Option<Transaction> {
+        let commitment = self.build_commitment_tx(state);
+        let index = commitment
+            .nondust_htlcs
+            .iter()
+            .position(|nondust| nondust.vout == vout)?;
+        let nondust = commitment.nondust_htlcs[index];
+        // Only offered HTLCs are reclaimed by their offerer on a timeout; a
+        // received HTLC is the holder's to claim with a preimage.
+        if !nondust.offered {
+            return None;
+        }
+
+        let their_sig = sig.htlc_sigs.get(index)?;
+        let htlc_txs = self.build_htlc_txs(&commitment);
+        let our_sig = self.sign_htlc_txs(&commitment, &htlc_txs, holder)[index];
+
+        let anchor = self.channel_type.supports_feature(Features::OPTION_ANCHORS);
+        let htlc_witness_script =
+            build_htlc_witness_script(&nondust.htlc, &commitment.keys, nondust.offered, anchor);
+
+        let their_sig_bytes = bitcoin::ecdsa::Signature {
+            signature: *their_sig,
+            sighash_type: remote_htlc_sighash_type(anchor),
+        }
+        .serialize()
+        .to_vec();
+        let our_sig_bytes = bitcoin::ecdsa::Signature {
+            signature: our_sig,
+            sighash_type: EcdsaSighashType::All,
+        }
+        .serialize()
+        .to_vec();
+
+        // BOLT 3 offered-HTLC timeout witness:
+        // `0 <remotehtlcsig> <localhtlcsig> <> <witness_script>`. The empty
+        // element where the success path carries the preimage selects the
+        // timeout branch of the witness script.
+        let witness = Witness::from_slice(&[
+            Vec::new(),
+            their_sig_bytes,
+            our_sig_bytes,
+            Vec::new(),
             htlc_witness_script.to_bytes(),
         ]);
         let mut htlc_tx = htlc_txs[index].tx.clone();

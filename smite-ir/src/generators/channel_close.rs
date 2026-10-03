@@ -77,10 +77,8 @@ impl Generator for ChannelCloseGenerator {
             Operation::LoadShutdownScript(accepted_shutdown_script(rng)),
             &[],
         );
-        let sent_shutdown = builder.append(
-            Operation::SendShutdown,
-            &[channel_id, closer_scriptpubkey],
-        );
+        let sent_shutdown =
+            builder.append(Operation::SendShutdown, &[channel_id, closer_scriptpubkey]);
 
         // The counterparty's `shutdown` names the script it wants paying, so
         // the closing transaction is built from what it actually asked for.

@@ -53,10 +53,8 @@ impl Generator for LegacyCloseGenerator {
             Operation::LoadShutdownScript(accepted_shutdown_script(rng)),
             &[],
         );
-        let sent_shutdown = builder.append(
-            Operation::SendShutdown,
-            &[channel_id, local_scriptpubkey],
-        );
+        let sent_shutdown =
+            builder.append(Operation::SendShutdown, &[channel_id, local_scriptpubkey]);
 
         // The counterparty's `shutdown` names the script it wants paying.
         let remote_scriptpubkey = builder.append(Operation::RecvShutdown, &[sent_shutdown]);

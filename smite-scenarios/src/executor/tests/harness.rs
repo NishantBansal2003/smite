@@ -62,7 +62,8 @@ pub struct MockBitcoinCli {
     utxos: Vec<Utxo>,
     change_spk: ScriptBuf,
     confirmations: u32,
-    /// Outputs reported absent from the confirmed UTXO set by `is_output_spent`.
+    /// Outputs reported spent (absent from the mempool-aware UTXO set) by
+    /// `is_output_spent`.
     spent_outputs: HashSet<OutPoint>,
 }
 
@@ -103,6 +104,11 @@ impl BitcoinRpc for MockBitcoinCli {
     }
 
     fn get_transaction_confirmations(&mut self, _txid: Txid) -> u32 {
+        self.confirmations
+    }
+
+    fn get_block_count(&mut self) -> u32 {
+        // The mock has no chain; mined blocks stand in for height.
         self.confirmations
     }
 

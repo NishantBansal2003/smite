@@ -349,10 +349,15 @@ impl BitcoinCli {
 
         let signed_tx: SignRawTransactionResponse = serde_json::from_slice(&signed_out.stdout)
             .expect("signrawtransactionwithwallet should return valid JSON");
-        assert!(
-            signed_tx.complete,
-            "signrawtransactionwithwallet returned complete=false"
-        );
+        // The fuzzer may re-broadcast a transaction whose inputs the wallet can
+        // no longer fully sign (e.g. spent by an earlier broadcast that was not
+        // yet deep enough to be caught by the confirmation check above). A
+        // partially-signed tx can't be broadcast, so skip it rather than crash,
+        // exactly as the already-confirmed case above does: an incompletely
+        // signable re-broadcast is a program artifact, not a target bug.
+        if !signed_tx.complete {
+            return None;
+        }
 
         let broadcast_out = self
             .run()
@@ -484,11 +489,36 @@ impl BitcoinCli {
             .map_or(0, |info| info.confirmations)
     }
 
-    /// Returns `true` if `outpoint` is absent from the confirmed UTXO set:
-    /// `gettxout` with `include_mempool=false` returns an empty result both for
-    /// an output spent by a confirmed transaction and for one that never
-    /// existed. Unconfirmed spends are ignored, so a sweep still in the mempool
-    /// does not count as claimed.
+    /// Returns the height of the most-work fully-validated chain
+    /// (`bitcoin-cli getblockcount`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bitcoin-cli getblockcount` fails to execute or returns output
+    /// that is not a block height.
+    #[must_use]
+    pub fn get_block_count(&self) -> u32 {
+        let out = self
+            .run()
+            .arg("getblockcount")
+            .output()
+            .expect("bitcoin-cli getblockcount should not fail");
+        assert!(
+            out.status.success(),
+            "bitcoin-cli getblockcount failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("getblockcount should return a block height")
+    }
+
+    /// Returns `true` if `outpoint` is absent from the UTXO set once the mempool
+    /// is taken into account: `gettxout` with `include_mempool=true` returns an
+    /// empty result for an output spent by a confirmed *or* unconfirmed
+    /// transaction, or one that never existed. A sweep still in the mempool thus
+    /// counts as spent — a target confirming its sweep has claimed the output.
     ///
     /// # Panics
     ///
@@ -500,8 +530,11 @@ impl BitcoinCli {
             .arg("gettxout")
             .arg(outpoint.txid.to_string())
             .arg(outpoint.vout.to_string())
-            // include_mempool = false: consult only confirmed chain state.
-            .arg("false")
+            // include_mempool = true: a spend sitting in the mempool counts as
+            // spent. A target that has broadcast but not yet confirmed its sweep
+            // of an output has claimed it, not lost it, so the settlement oracle
+            // must not treat such an output as unclaimed.
+            .arg("true")
             .output()
             .expect("bitcoin-cli gettxout should not fail");
         assert!(
@@ -509,8 +542,9 @@ impl BitcoinCli {
             "bitcoin-cli gettxout failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        // An unspent, confirmed output prints a JSON object; a spent or unknown
-        // one prints nothing (an empty, whitespace-only response).
+        // An unspent output (none of the chain or the mempool spends it) prints a
+        // JSON object; a spent or unknown one prints nothing (an empty,
+        // whitespace-only response).
         out.stdout.iter().all(u8::is_ascii_whitespace)
     }
 
