@@ -120,14 +120,6 @@ pub trait BitcoinRpc {
     /// Returns the confirmed block position of the transaction with the given
     /// txid, or `None` if it is unconfirmed or unknown to the node.
     fn get_transaction_block_position(&mut self, txid: Txid) -> Option<TxBlockPosition>;
-
-    /// Returns `true` if `outpoint` is absent from the UTXO set once the
-    /// mempool is taken into account, i.e. it has been spent by a confirmed
-    /// *or* unconfirmed transaction, or never existed. A spend still sitting in
-    /// the mempool counts: a target that has broadcast but not yet confirmed its
-    /// sweep has claimed the output, not lost it.
-    #[must_use]
-    fn is_output_spent(&mut self, outpoint: OutPoint) -> bool;
 }
 
 impl BitcoinRpc for BitcoinCli {
@@ -161,10 +153,6 @@ impl BitcoinRpc for BitcoinCli {
 
     fn get_transaction_block_position(&mut self, txid: Txid) -> Option<TxBlockPosition> {
         BitcoinCli::get_transaction_block_position(self, txid)
-    }
-
-    fn is_output_spent(&mut self, outpoint: OutPoint) -> bool {
-        BitcoinCli::is_output_spent(self, outpoint)
     }
 }
 
@@ -373,9 +361,6 @@ pub struct Executor<C, B, R> {
     /// Payment preimages learnt during execution, keyed by their payment hash,
     /// so received-HTLC outputs can be swept on-chain after a force close.
     known_preimages: HashMap<[u8; 32], [u8; 32]>,
-    /// Holder commitments we broadcast on-chain, checked at scenario end to
-    /// confirm the target recovered every output it was owed.
-    broadcast_commitments: Vec<BroadcastCommitmentRecord>,
     /// HTLC-success transactions queued by a `BroadcastCommitment`, held back
     /// until the commitment they spend is confirmed, since a second-stage HTLC
     /// tx cannot enter the mempool before then (its relative timelock).
@@ -386,14 +371,6 @@ pub struct Executor<C, B, R> {
     /// the target should have recovered — the target lost those funds, which
     /// `verify_settlement` reports.
     adversary_sweeps: Vec<AdversarySweep>,
-}
-
-/// A holder commitment we put on-chain, with the outputs the target must sweep.
-struct BroadcastCommitmentRecord {
-    /// Txid of the broadcast commitment transaction.
-    txid: Txid,
-    /// Output indices on that transaction the target was entitled to claim.
-    target_outputs: Vec<u32>,
 }
 
 /// A counterparty HTLC-timeout claim on a target-owed output, broadcast once
@@ -454,7 +431,6 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             gossip: GossipState::default(),
             closed_channels: HashSet::new(),
             known_preimages: HashMap::new(),
-            broadcast_commitments: Vec::new(),
             pending_htlc_sweeps: Vec::new(),
             adversary_sweeps: Vec::new(),
         }
@@ -533,23 +509,17 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
         }
     }
 
-    /// Checks, for each holder commitment we broadcast, that the target did not
-    /// lose an output it should have recovered.
+    /// Checks that no commitment we broadcast let us take an output the target
+    /// should have recovered — the actual fund-loss property, decided from chain
+    /// state alone (the check mines nothing and waits for nothing, so advancing
+    /// timelocks and giving the target room to act are the program's
+    /// responsibility).
     ///
-    /// Two kinds of loss are judged, each decided from chain state alone — the
-    /// check mines nothing and waits for nothing, so advancing timelocks and
-    /// giving the target room to act are the program's responsibility:
-    ///
-    /// - A **revoked** commitment's `to_local` and HTLC outputs: the target must
-    ///   penalize them promptly or lose them to `to_self_delay`, so one left
-    ///   unspent — in neither a confirmed transaction nor the mempool — is a loss.
-    /// - An HTLC we offered on a **current** commitment: rather than demand the
-    ///   target sweep it within an arbitrary window (it may economically defer
-    ///   a non-urgent claim), we queued our own HTLC-timeout claim on it. If that
-    ///   claim *confirmed*, we took the output the target should have had — a
-    ///   loss. If the target claimed it first, our claim never confirmed.
-    ///
-    /// A commitment that never confirmed is skipped.
+    /// For an HTLC we offered on a commitment we force-closed, rather than demand
+    /// the target sweep it within an arbitrary window (it may economically defer
+    /// a non-urgent claim), we queue our own HTLC-timeout claim on it. If that
+    /// claim *confirmed*, we took the output the target should have had — a loss.
+    /// If the target claimed it first, our claim never confirmed.
     ///
     /// # Errors
     ///
@@ -567,22 +537,6 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     sweep.commitment_txid,
                     sweep.target_vout,
                 ));
-            }
-        }
-
-        let records = std::mem::take(&mut self.broadcast_commitments);
-        for record in records {
-            if self.bitcoin_cli.get_transaction_confirmations(record.txid) == 0 {
-                continue;
-            }
-            for vout in record.target_outputs {
-                let outpoint = OutPoint {
-                    txid: record.txid,
-                    vout,
-                };
-                if !self.bitcoin_cli.is_output_spent(outpoint) {
-                    return Err(Violation::UnclaimedOutput(record.txid, vout));
-                }
             }
         }
         Ok(())
@@ -1191,7 +1145,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         log::debug!(
                             "[{:?}] BroadcastCommitment: {} on {channel_id}, {} htlc sweep(s) queued",
                             start.elapsed(),
-                            plan.record.txid,
+                            plan.commitment_tx.compute_txid(),
                             plan.pending_sweeps.len(),
                         );
                         // Broadcast only the commitment now. Its second-stage
@@ -1205,7 +1159,6 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                             self.private_mempool.push((txid, hex));
                         }
                         self.unmined_txids.insert(txid);
-                        self.broadcast_commitments.push(plan.record);
                         self.pending_htlc_sweeps.extend(plan.pending_sweeps);
                         self.adversary_sweeps.extend(plan.adversary_sweeps);
 
@@ -3680,9 +3633,8 @@ fn record_send_error(
     }
 }
 
-/// A planned commitment force close: the commitment to broadcast now, the
-/// HTLC-success sweeps to release once it confirms, and the record of outputs
-/// the target must later be shown to have claimed.
+/// A planned commitment force close: the commitment to broadcast now and the
+/// second-stage sweeps to release once it confirms.
 struct CommitmentBroadcastPlan {
     /// The fully-witnessed holder commitment transaction, broadcast immediately.
     commitment_tx: bitcoin::Transaction,
@@ -3691,8 +3643,6 @@ struct CommitmentBroadcastPlan {
     /// Counterparty HTLC-timeout claims on target-owed outputs, queued until
     /// their timelock matures.
     adversary_sweeps: Vec<AdversarySweep>,
-    /// Settlement record checked at scenario end.
-    record: BroadcastCommitmentRecord,
 }
 
 /// Plans a holder-commitment force close on `channel_id`: selects the commitment
@@ -3736,19 +3686,13 @@ fn plan_commitment_broadcast(
 
     let mut pending_sweeps = Vec::new();
     let mut adversary_sweeps = Vec::new();
-    let mut target_outputs = Vec::new();
 
-    if revoked {
-        // The target sweeps a revoked commitment wholesale with the revocation
-        // key: its `to_local` (the penalty) and every HTLC output. `to_remote`
-        // is trivially the target's and is not checked. This is the urgent
-        // penalty regime, where the target must act before `to_self_delay`, so
-        // an output left unspent is judged directly (see `verify_settlement`).
-        if let Some(vout) = broadcast.to_local_vout {
-            target_outputs.push(vout);
-        }
-        target_outputs.extend(broadcast.htlcs.iter().map(|htlc| htlc.vout));
-    } else {
+    // A revoked commitment is broadcast only to exercise the target's penalty
+    // path; we queue and judge nothing on it. Whether the target sweeps a
+    // revoked output in time is an economic choice it is entitled to make — a
+    // small output can cost more in fees to claim than it is worth — so one left
+    // unswept is not a loss we can conclude from chain state alone.
+    if !revoked {
         // On a current commitment, sweep received HTLCs whose preimage we hold.
         // The sweep is queued, not broadcast now: a second-stage HTLC tx has a
         // relative timelock and only becomes valid once the commitment confirms,
@@ -3811,17 +3755,13 @@ fn plan_commitment_broadcast(
         // received HTLC we do not sweep is the target's to reclaim at its own
         // timeout (we hold no preimage, so we can never take it), and the paired
         // forward HTLC is judged by the HTLC-timeout claim queued above (a loss
-        // only if that claim confirms). `target_outputs` therefore stays empty.
+        // only if that claim confirms).
     }
 
     Some(CommitmentBroadcastPlan {
         commitment_tx: broadcast.tx,
         pending_sweeps,
         adversary_sweeps,
-        record: BroadcastCommitmentRecord {
-            txid,
-            target_outputs,
-        },
     })
 }
 

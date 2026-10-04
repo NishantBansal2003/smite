@@ -383,6 +383,15 @@ impl BitcoinCli {
             if stderr.contains("non-BIP68-final") || stderr.contains("non-final") {
                 return None;
             }
+            // Another transaction already in the mempool spends the same input —
+            // our own earlier broadcast, or the target's (both sides can force
+            // close the same channel) — and this one's fee is too low to replace
+            // it under BIP125. That conflicting transaction is what claims the
+            // output; a redundant, inferior-fee re-broadcast is a program
+            // artifact, not a target bug, so skip it rather than crash.
+            if stderr.contains("insufficient fee, rejecting replacement") {
+                return None;
+            }
             panic!("bitcoin-cli sendrawtransaction failed: {stderr}");
         }
 
@@ -512,40 +521,6 @@ impl BitcoinCli {
             .trim()
             .parse()
             .expect("getblockcount should return a block height")
-    }
-
-    /// Returns `true` if `outpoint` is absent from the UTXO set once the mempool
-    /// is taken into account: `gettxout` with `include_mempool=true` returns an
-    /// empty result for an output spent by a confirmed *or* unconfirmed
-    /// transaction, or one that never existed. A sweep still in the mempool thus
-    /// counts as spent — a target confirming its sweep has claimed the output.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `bitcoin-cli gettxout` fails to execute.
-    #[must_use]
-    pub fn is_output_spent(&self, outpoint: OutPoint) -> bool {
-        let out = self
-            .run()
-            .arg("gettxout")
-            .arg(outpoint.txid.to_string())
-            .arg(outpoint.vout.to_string())
-            // include_mempool = true: a spend sitting in the mempool counts as
-            // spent. A target that has broadcast but not yet confirmed its sweep
-            // of an output has claimed it, not lost it, so the settlement oracle
-            // must not treat such an output as unclaimed.
-            .arg("true")
-            .output()
-            .expect("bitcoin-cli gettxout should not fail");
-        assert!(
-            out.status.success(),
-            "bitcoin-cli gettxout failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // An unspent output (none of the chain or the mempool spends it) prints a
-        // JSON object; a spent or unknown one prints nothing (an empty,
-        // whitespace-only response).
-        out.stdout.iter().all(u8::is_ascii_whitespace)
     }
 
     /// Returns the position of the confirmed transaction with the given txid,

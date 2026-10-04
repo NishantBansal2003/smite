@@ -3,7 +3,7 @@
 use crate::executor::*;
 use bitcoin::{Amount, Transaction};
 use smite::bolt::{AcceptChannelTlvs, ChannelTypeVariant, FromMessage, REGTEST_CHAIN_HASH};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::str::FromStr;
 
 // -- MockConnection --
@@ -62,9 +62,6 @@ pub struct MockBitcoinCli {
     utxos: Vec<Utxo>,
     change_spk: ScriptBuf,
     confirmations: u32,
-    /// Outputs reported spent (absent from the mempool-aware UTXO set) by
-    /// `is_output_spent`.
-    spent_outputs: HashSet<OutPoint>,
 }
 
 impl BitcoinRpc for MockBitcoinCli {
@@ -120,10 +117,6 @@ impl BitcoinRpc for MockBitcoinCli {
             block_height: 800_042,
             tx_index: 7,
         })
-    }
-
-    fn is_output_spent(&mut self, outpoint: OutPoint) -> bool {
-        self.spent_outputs.contains(&outpoint)
     }
 }
 
