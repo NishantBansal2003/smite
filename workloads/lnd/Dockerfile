@@ -3,7 +3,7 @@ FROM debian:bookworm AS builder
 # Build arguments
 ARG LLVM_V=19
 ARG GO_VERSION=1.26.8
-ARG LND_VERSION=v0.21.3-beta
+ARG LND_VERSION=v0.21.4-beta
 ARG BITCOIN_VERSION=30.3
 
 ENV LLVM_V=${LLVM_V}
