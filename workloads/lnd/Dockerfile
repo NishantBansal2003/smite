@@ -3,7 +3,7 @@ FROM debian:bookworm AS builder
 # Build arguments
 ARG LLVM_V=19
 ARG GO_VERSION=1.26.8
-ARG LND_VERSION=v0.21.4-beta
+ARG LND_VERSION=bbad0489418de8416d171cb8e18c50d069761d49
 ARG BITCOIN_VERSION=30.3
 
 ENV LLVM_V=${LLVM_V}
@@ -43,7 +43,8 @@ ENV GOPATH="/go"
 ENV PATH="${GOPATH}/bin:${PATH}"
 
 # Clone LND
-RUN git clone --depth 1 --branch ${LND_VERSION} https://github.com/lightningnetwork/lnd.git /lnd
+RUN git clone https://github.com/lightningnetwork/lnd.git /lnd \
+    && git -C /lnd checkout ${LND_VERSION}
 
 # Download and install Bitcoin Core
 WORKDIR /tmp
