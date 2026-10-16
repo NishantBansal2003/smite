@@ -384,6 +384,12 @@ pub struct ChannelState {
     /// Whether a `funding_signed` has already been accepted for this channel.
     /// Any later one means the target re-signed a channel it already funded.
     pub funding_signed_received: bool,
+    /// The channel a later `funding_created` for the same funding outpoint, and
+    /// so the same `channel_id`, opened on another negotiation before any
+    /// `funding_signed` arrived. The target may answer either one, so which of
+    /// the two this `channel_id` refers to is only settled by the
+    /// `funding_signed` signature.
+    pub colliding_channel: Option<Box<ChannelState>>,
     /// Whether we reconnected after sending `funding_created` and before any
     /// `funding_signed` arrived. BOLT 2 lets the acceptor forget a channel it
     /// has not sent `funding_signed` for, so a later `funding_created` for the
@@ -467,6 +473,7 @@ impl ChannelState {
             was_funding_mined_prematurely,
             sent_invalid_signature,
             funding_signed_received: false,
+            colliding_channel: None,
             reconnected_before_funding_signed: false,
             counterparty_scid_alias: None,
             alternative_holder_points: Vec::new(),

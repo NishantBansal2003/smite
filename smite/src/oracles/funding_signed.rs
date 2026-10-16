@@ -58,9 +58,10 @@ impl Oracle<FundingSignedContext<'_>> for FundingSignedOracle {
 
         // Check that the `funding_signed` itself is valid.
         //
-        // NOTE: If the colliding channel never received its own
-        // `funding_signed`, a channel_id collision (see above) surfaces here as
-        // an invalid signature instead.
+        // NOTE: A channel_id collision (see above) with a channel that never
+        // received its own `funding_signed` is settled by the caller before
+        // this oracle runs, by keeping whichever of the two channels the
+        // signature verifies against.
         if !channel.config.verify_counterparty_signature(
             &channel.commitments,
             &channel.holder,

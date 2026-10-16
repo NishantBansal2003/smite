@@ -287,7 +287,15 @@ impl ReplyChannelRange {
         let first_blocknum = u32::read(&mut cursor)?;
         let number_of_blocks = u32::read(&mut cursor)?;
         let sync_complete = u8::read(&mut cursor)?;
-        let short_channel_ids = EncodedShortIds::read_field(&mut cursor)?;
+        // BOLT 7 requires the encoding type byte only of a query's
+        // `encoded_short_ids`, so a reply carrying no ids may leave the field
+        // empty, as CLN does when it answers a query for an unknown chain.
+        let short_channel_ids = if let Some(rest) = cursor.strip_prefix(&[0, 0]) {
+            cursor = rest;
+            EncodedShortIds::raw(Vec::new())
+        } else {
+            EncodedShortIds::read_field(&mut cursor)?
+        };
 
         let tlv_stream = TlvStream::decode(cursor)?;
         Ok(Self {

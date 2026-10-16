@@ -752,6 +752,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &variables,
                         &instr.inputs,
                         &mut self.channel_states,
+                        &self.closed_channels,
                         &mut self.negotiations,
                         &self.mined_txids,
                         malformation.as_ref(),
@@ -1217,6 +1218,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         RECV_IDLE_TIMEOUT,
                     )?;
                     log::debug!("[{:?}] RecvFundingSigned: received", start.elapsed());
+                    settle_colliding_channel(&mut self.channel_states, &fs);
                     FundingSignedOracle.evaluate(&FundingSignedContext {
                         funding_signed: &fs,
                         channel: self.channel_states.get(&fs.channel_id),
@@ -1599,6 +1601,7 @@ fn build_funding_created(
     variables: &[Option<Variable>],
     inputs: &[usize],
     channel_states: &mut HashMap<ChannelId, ChannelState>,
+    closed_channels: &HashSet<ChannelId>,
     negotiations: &mut HashMap<TemporaryChannelId, ChannelNegotiation>,
     mined_txids: &HashSet<Txid>,
     malformation: Option<&Malformation>,
@@ -1747,23 +1750,35 @@ fn build_funding_created(
         let sent_invalid_signature =
             is_signature_malformed || opener_funding_pubkey != open_channel.funding_pubkey;
 
-        // A channel the target may have forgotten across a reconnect is
-        // replaced, as this `funding_created` may open it afresh.
-        if channel_states
-            .get(&channel_id)
-            .is_none_or(|state| state.reconnected_before_funding_signed)
-        {
-            channel_states.insert(
-                channel_id,
-                ChannelState::new(
-                    config,
-                    holder,
-                    commitments,
-                    is_funding_outpoint_valid,
-                    was_funding_mined_prematurely,
-                    sent_invalid_signature,
-                ),
-            );
+        let channel = ChannelState::new(
+            config,
+            holder,
+            commitments,
+            is_funding_outpoint_valid,
+            was_funding_mined_prematurely,
+            sent_invalid_signature,
+        );
+        match channel_states.get_mut(&channel_id) {
+            // The outpoint is a closed channel's, whose `channel_id` the target
+            // still knows, so it must refuse this channel. Messages it sends
+            // under that `channel_id` belong to the closed channel.
+            None if closed_channels.contains(&channel_id) => {}
+            // A channel the target may have forgotten across a reconnect is
+            // replaced, as this `funding_created` may open it afresh.
+            None => {
+                channel_states.insert(channel_id, channel);
+            }
+            Some(state) if state.reconnected_before_funding_signed => {
+                *state = channel;
+            }
+            // Another negotiation's `funding_created` for the same outpoint is
+            // kept aside until a `funding_signed` shows which one the target
+            // opened.
+            Some(state) => {
+                if !state.funding_signed_received && state.colliding_channel.is_none() {
+                    state.colliding_channel = Some(Box::new(channel));
+                }
+            }
         }
     }
 
@@ -3582,6 +3597,37 @@ fn record_recv_accept_channel(
     Ok(())
 }
 
+/// Settles which of two channels opened on the same funding outpoint a
+/// received `funding_signed` answers.
+///
+/// The target accepting one of them and rejecting the other is not a
+/// violation, so the colliding channel takes over the `channel_id` when the
+/// signature verifies against its initial commitment but not the tracked one's.
+/// Either way it is dropped: once one channel is funded, the other `funding_signed`
+/// would be a duplicate.
+fn settle_colliding_channel(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    funding_signed: &FundingSigned,
+) {
+    let Some(state) = channel_states.get_mut(&funding_signed.channel_id) else {
+        return;
+    };
+    let Some(colliding) = state.colliding_channel.take() else {
+        return;
+    };
+    let signs = |state: &ChannelState| {
+        state.config.verify_counterparty_signature(
+            &state.commitments,
+            &state.holder,
+            &funding_signed.signature,
+            &[],
+        )
+    };
+    if !signs(state) && signs(&colliding) {
+        *state = *colliding;
+    }
+}
+
 /// Records that a `funding_signed` has been accepted for its channel.
 ///
 /// # Panics
@@ -4097,11 +4143,27 @@ fn record_recv_commitment_signed(
         .update_per_commitment_point(holder_side, next_per_commitment_point);
     state.commitments.advance_commitment_number(holder_side);
 
+    // A `revoke_and_ack` the counterparty sent before a reconnect may have been
+    // dropped with the old connection unread, while the `channel_reestablish`
+    // we sent claimed it arrived. The counterparty then signs a commitment
+    // carrying the updates that `revoke_and_ack` moved onto ours, so apply
+    // them as it would have.
+    let counterparty_side = holder_side.other();
+    let signs_after_lost_revocation = |state: &mut ChannelState| -> Result<bool, ExecuteError> {
+        if state.counterparty_htlc_updates().awaiting_revoke.is_empty() {
+            return Ok(false);
+        }
+        state.revoke_htlc_updates(counterparty_side);
+        state.apply_pending_htlc_updates(holder_side)?;
+        Ok(signs_commitment(state))
+    };
+
     // Commitment #1 may have been signed with any point a repeated
     // `channel_ready` advertised. The one it verifies against is the one the
     // counterparty kept, so it becomes the commitment's point from here on.
     let alternatives = std::mem::take(&mut state.alternative_holder_points);
     let verified = signs_commitment(state)
+        || signs_after_lost_revocation(state)?
         || alternatives.into_iter().any(|point| {
             state
                 .commitments
@@ -4150,6 +4212,16 @@ fn record_recv_revoke_and_ack(
     let state = channel_states
         .get_mut(&revoke_and_ack.channel_id)
         .ok_or(Violation::UnknownChannel(revoke_and_ack.channel_id))?;
+
+    // A `channel_reestablish` we sent may claim we never received the
+    // counterparty's last `revoke_and_ack`, which BOLT 2 then has it
+    // retransmit, repeating the secret it last revealed. Our state may have
+    // advanced since (e.g. we already signed its next commitment), and the
+    // retransmission revokes nothing new, so it leaves the state unchanged.
+    if state.counterparty_last_revealed_secret == Some(revoke_and_ack.per_commitment_secret) {
+        return Ok(());
+    }
+
     *state.next_counterparty_per_commitment_point_mut() =
         Some(revoke_and_ack.next_per_commitment_point);
     // Remember the revealed secret so a later `channel_reestablish` can echo it

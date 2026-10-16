@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
 
-use bitcoin::consensus::encode::serialize_hex;
+use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::{Address, Amount, Network, OutPoint, ScriptBuf, Transaction, Txid};
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +140,10 @@ impl BitcoinCli {
     /// attempts fail, that means the target is replacing its transactions far
     /// more often than expected.
     ///
+    /// A private transaction whose inputs were spent after it was stored (e.g.
+    /// the target claimed the same output first) can never be mined, so it is
+    /// dropped and the block retried without it.
+    ///
     /// # Panics
     ///
     /// - If `bitcoin-cli getrawmempool`, `getnewaddress`, or `generateblock`
@@ -148,7 +152,8 @@ impl BitcoinCli {
     ///   `MAX_ATTEMPTS` attempts.
     /// - If `getrawmempool` does not return valid JSON.
     /// - If `getnewaddress` does not return a valid regtest address.
-    /// - If any transaction in `private_mempool` is consensus-invalid.
+    /// - If any transaction in `private_mempool` is consensus-invalid for a
+    ///   reason other than its inputs having been spent.
     /// - If the combined transaction list contains a duplicate rawtx/txid or is
     ///   not topologically ordered.
     fn mine_block_including(&self, private_mempool: &[String]) {
@@ -159,9 +164,11 @@ impl BitcoinCli {
         const MAX_ATTEMPTS: usize = 3;
 
         let address = self.get_new_address();
-        for attempt in 1..=MAX_ATTEMPTS {
+        let mut private_mempool = private_mempool.to_vec();
+        let mut attempt = 1;
+        loop {
             let mut txs = self.get_raw_mempool();
-            txs.extend_from_slice(private_mempool);
+            txs.extend_from_slice(&private_mempool);
             let txs_json = serde_json::to_string(&txs).expect("tx list serializes to valid JSON");
 
             let gen_out = self
@@ -175,13 +182,31 @@ impl BitcoinCli {
                 return;
             }
 
+            // Drop a private transaction whose inputs are now spent, as it lost
+            // the race for them and no block can include it.
+            let stderr = String::from_utf8_lossy(&gen_out.stderr);
+            if let Some(index) = stderr
+                .split_once("inputs missing/spent in transaction ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .and_then(|txid| Txid::from_str(txid).ok())
+                .and_then(|txid| {
+                    private_mempool.iter().position(|hex| {
+                        deserialize_hex::<Transaction>(hex)
+                            .is_ok_and(|tx| tx.compute_txid() == txid)
+                    })
+                })
+            {
+                private_mempool.remove(index);
+                continue;
+            }
+
             // Only retry if a snapshotted transaction left the mempool (e.g.
             // replaced by an RBF fee bump) before the block was generated.
-            let stderr = String::from_utf8_lossy(&gen_out.stderr);
             assert!(
                 stderr.contains("not in mempool") && attempt < MAX_ATTEMPTS,
                 "bitcoin-cli generateblock failed: {stderr}"
             );
+            attempt += 1;
         }
     }
 
@@ -388,8 +413,12 @@ impl BitcoinCli {
             // close the same channel) — and this one's fee is too low to replace
             // it under BIP125. That conflicting transaction is what claims the
             // output; a redundant, inferior-fee re-broadcast is a program
-            // artifact, not a target bug, so skip it rather than crash.
-            if stderr.contains("insufficient fee, rejecting replacement") {
+            // artifact, not a target bug, so skip it rather than crash. Cluster
+            // mempool reports the same rejection as not improving the feerate
+            // diagram.
+            if stderr.contains("insufficient fee, rejecting replacement")
+                || stderr.contains("does not improve feerate diagram")
+            {
                 return None;
             }
             panic!("bitcoin-cli sendrawtransaction failed: {stderr}");
