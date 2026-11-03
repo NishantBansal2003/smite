@@ -33,6 +33,10 @@ const MAX_DUST_LIMIT_SATOSHIS: u64 = 10_000;
 // close, so values above this (~2 weeks) are considered unreasonably large.
 const MAX_TO_SELF_DELAY: u16 = 2016;
 
+// A shallow depth leaves the funding transaction open to double-spending via
+// a reorg, so non-zeroconf values below this are considered unreasonably small.
+const MIN_MINIMUM_DEPTH: u32 = 3;
+
 /// Context for `AcceptChannelOracle`
 pub struct AcceptChannelContext<'a> {
     /// The `accept_channel` received from the peer.
@@ -314,6 +318,16 @@ fn verify_accept_channel(
     {
         return Err(format!(
             "option_zeroconf requires minimum_depth to be 0, but got {}",
+            accept_channel.minimum_depth,
+        ));
+    }
+
+    // Check that a non-zeroconf channel has a reasonable minimum depth.
+    if !channel_type.supports_feature(Features::OPTION_ZEROCONF)
+        && accept_channel.minimum_depth < MIN_MINIMUM_DEPTH
+    {
+        return Err(format!(
+            "non-zeroconf requires minimum_depth of at least {MIN_MINIMUM_DEPTH}, but got {}",
             accept_channel.minimum_depth,
         ));
     }
@@ -1130,6 +1144,20 @@ mod tests {
             &sample_negotiated_features(),
             &HashMap::new(),
             "invalid accept_channel: option_zeroconf requires minimum_depth to be 0",
+        );
+    }
+
+    #[test]
+    fn accept_channel_minimum_depth_below_the_minimum() {
+        let mut ac = accept_channel();
+        ac.minimum_depth = MIN_MINIMUM_DEPTH - 1;
+
+        assert_fail(
+            &ac,
+            Some(&pending_negotiation(open_channel())),
+            &sample_negotiated_features(),
+            &HashMap::new(),
+            "invalid accept_channel: non-zeroconf requires minimum_depth of at least 3, but got 2",
         );
     }
 
