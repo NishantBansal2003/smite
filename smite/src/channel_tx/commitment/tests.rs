@@ -98,6 +98,7 @@ fn sample_chan_config(funding_satoshis: u64, channel_type: Features) -> ChannelC
         opener: sample_party(),
         acceptor: sample_party(),
         minimum_depth: 8,
+        announce_channel: true,
     }
 }
 
