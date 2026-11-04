@@ -3172,6 +3172,7 @@ fn recv_non_ping(
                     revealed_pubkeys,
                     funding_confirmations,
                     revealed_scids: implicit.revealed_scids,
+                    funding_scid,
                 })?;
                 record_recv_channel_ready(
                     channel_states,
