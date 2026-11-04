@@ -127,7 +127,9 @@ impl Oracle<ChannelReadyContext<'_>> for ChannelReadyOracle {
         {
             return Err(Violation::InvalidChannelReady(
                 context.channel_ready.channel_id,
-                format!("real short_channel_id {real_scid} reuses the alias of channel {origin}"),
+                format!(
+                    "real short_channel_id {real_scid} collides with the alias of channel {origin}"
+                ),
             ));
         }
 
@@ -458,7 +460,9 @@ mod tests {
 
         assert_fail(
             &inputs,
-            &format!("real short_channel_id {FUNDING_SCID} reuses the alias of channel {origin}"),
+            &format!(
+                "real short_channel_id {FUNDING_SCID} collides with the alias of channel {origin}"
+            ),
         );
     }
 

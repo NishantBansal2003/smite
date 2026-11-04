@@ -25,9 +25,6 @@ const COMMITMENT_TX_BASE_WEIGHT_NON_ANCHOR: u64 = 724;
 /// Weight of an anchor commitment transaction without HTLCs.
 const COMMITMENT_TX_BASE_WEIGHT_ANCHOR: u64 = 1124;
 
-/// Channel flag requesting that the channel be announced to the network.
-const ANNOUNCE_CHANNEL_FLAG: u8 = 1;
-
 /// Errors that can occur when constructing or validating commitment transactions.
 #[derive(Debug, thiserror::Error)]
 pub enum CommitmentError {
@@ -203,7 +200,7 @@ impl ChannelConfig {
                 to_self_delay: accept_channel.to_self_delay,
             },
             minimum_depth: accept_channel.minimum_depth,
-            announce_channel: open_channel.channel_flags & ANNOUNCE_CHANNEL_FLAG != 0,
+            announce_channel: open_channel.announce_channel(),
         };
         let commitments = config.new_initial_commitments(
             open_channel.push_msat,

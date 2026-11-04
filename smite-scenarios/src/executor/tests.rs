@@ -1618,7 +1618,7 @@ fn execute_recv_channel_ready_rejects_scid_matching_another_channels_alias() {
     };
     assert_eq!(*id, second_funding_channel_id());
     assert!(reason.contains(&format!(
-        "real short_channel_id {alias} reuses the alias of channel {}",
+        "real short_channel_id {alias} collides with the alias of channel {}",
         funding_channel_id(),
     )));
 }

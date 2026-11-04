@@ -209,8 +209,12 @@ impl ClnTarget {
             cmd.env("LD_PRELOAD", handler);
         }
 
+        // Run CLN on regtest with a config close to its mainnet defaults.
         cmd.arg(format!("--lightning-dir={}", cln_dir.display()))
             .arg("--network=regtest")
+            .arg("--watchtime-blocks=144")
+            .arg("--funding-confirms=3")
+            .arg("--ignore-fee-limits=false")
             .arg(format!(
                 "--bitcoin-rpcconnect=127.0.0.1:{}",
                 config.bitcoind_rpc_port
