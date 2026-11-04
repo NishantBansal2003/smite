@@ -1,14 +1,15 @@
 mod harness;
 mod programs;
 
-use std::str::FromStr;
-
 use super::*;
 use bitcoin::Amount;
 use bitcoin::secp256k1::{Secp256k1, SecretKey};
 use harness::*;
 use programs::*;
-use smite::bolt::{AcceptChannelTlvs, GossipTimestampFilter, Init, Ping};
+use smite::bolt::{
+    AcceptChannelTlvs, ChannelReadyTlvs, EncodedShortIds, GossipTimestampFilter, Init, Ping,
+    QueryShortChannelIds, QueryShortChannelIdsTlvs, ReplyShortChannelIdsEnd,
+};
 use smite_ir::Instruction;
 use smite_ir::builder::ProgramBuilder;
 use smite_ir::operation::ShutdownScriptVariant;
@@ -311,6 +312,57 @@ fn execute_derive_point() {
 }
 
 #[test]
+fn execute_derive_temporary_channel_id_v2() {
+    let mut b = ProgramBuilder::new();
+    let revocation_basepoint = b.append(Operation::LoadTargetPubkeyFromContext, &[]);
+    let channel_id = b.append(
+        Operation::DeriveTemporaryChannelIdV2,
+        &[revocation_basepoint],
+    );
+    let scriptpubkey = b.append(
+        Operation::LoadShutdownScript(ShutdownScriptVariant::Empty),
+        &[],
+    );
+    b.append(Operation::SendShutdown, &[channel_id, scriptpubkey]);
+
+    let mut fx = Fixture::new();
+    fx.run(&b.build());
+
+    assert_eq!(
+        fx.sent::<Shutdown>(0).channel_id,
+        ChannelId::v2_temporary_from_revocation_basepoint(&sample_context().target_pubkey),
+    );
+}
+
+#[test]
+fn execute_derive_channel_id_v2() {
+    let mut b = ProgramBuilder::new();
+    let our_basepoint = b.append(Operation::LoadTargetPubkeyFromContext, &[]);
+    let their_privkey = b.append(Operation::LoadPrivateKey([0x22; 32]), &[]);
+    let their_basepoint = b.append(Operation::DerivePoint, &[their_privkey]);
+    let channel_id = b.append(
+        Operation::DeriveChannelIdV2,
+        &[our_basepoint, their_basepoint],
+    );
+    let scriptpubkey = b.append(
+        Operation::LoadShutdownScript(ShutdownScriptVariant::Empty),
+        &[],
+    );
+    b.append(Operation::SendShutdown, &[channel_id, scriptpubkey]);
+
+    let mut fx = Fixture::new();
+    fx.run(&b.build());
+
+    let secp = Secp256k1::new();
+    let their_basepoint =
+        PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[0x22; 32]).unwrap());
+    assert_eq!(
+        fx.sent::<Shutdown>(0).channel_id,
+        ChannelId::v2_from_revocation_basepoints(&sample_context().target_pubkey, &their_basepoint),
+    );
+}
+
+#[test]
 fn execute_recv_and_extract_all_fields() {
     // Receive accept_channel (v0), then extract all 16 fields (v1..v16).
     let fields = [
@@ -397,14 +449,27 @@ fn execute_recv_auto_pong() {
 #[test]
 fn execute_recv_skips_gossip() {
     let gossip = GossipTimestampFilter::new([0u8; 32], 0, 86400);
+    let query = QueryShortChannelIds {
+        chain_hash: [0u8; 32],
+        short_channel_ids: EncodedShortIds::uncompressed(vec![ShortChannelId::from_u64(
+            0x0008_3b04_0003_4d00,
+        )]),
+        tlvs: QueryShortChannelIdsTlvs::default(),
+    };
+    let reply_end = ReplyShortChannelIdsEnd {
+        chain_hash: [0u8; 32],
+        full_information: 1,
+    };
 
     let mut fx = Fixture::new()
         .queue(&Message::GossipTimestampFilter(gossip))
+        .queue(&Message::QueryShortChannelIds(query))
+        .queue(&Message::ReplyShortChannelIdsEnd(reply_end))
         .queue(&Message::AcceptChannel(sample_accept_channel()));
     fx.run(&negotiate_channel_program(&announced_open_channel()));
 
     let accept_channel = fx
-        .negotiation(&TemporaryChannelId::new([0xbb; 32]))
+        .negotiation(&TEMPORARY_CHANNEL_ID)
         .accept_channel
         .as_ref()
         .expect("accept_channel recorded");
@@ -413,15 +478,13 @@ fn execute_recv_skips_gossip() {
 
 #[test]
 fn execute_records_negotiation_for_open_and_accept() {
-    let temporary_channel_id = TemporaryChannelId::new([0xbb; 32]);
-
     let mut fx = Fixture::new().queue(&Message::AcceptChannel(sample_accept_channel()));
     fx.run(&negotiate_channel_program(&announced_open_channel()));
 
-    let pending = fx.negotiation(&temporary_channel_id);
+    let pending = fx.negotiation(&TEMPORARY_CHANNEL_ID);
     assert_eq!(
         pending.open_channel.temporary_channel_id,
-        temporary_channel_id
+        TEMPORARY_CHANNEL_ID
     );
     let accept_channel = pending.accept_channel.as_ref().unwrap();
     assert_eq!(accept_channel.clone(), sample_accept_channel());
@@ -452,8 +515,6 @@ fn execute_recv_accept_channel_unknown_channel() {
 
 #[test]
 fn execute_recv_accept_channel_opener_cannot_afford_fee() {
-    let temporary_channel_id = TemporaryChannelId::new([0xbb; 32]);
-
     // Set `push_msat` so the opener cannot afford the commitment fee
     // requiring the peer to reject the `open_channel` per BOLT 2.
     let mut oc = announced_open_channel();
@@ -466,7 +527,7 @@ fn execute_recv_accept_channel_opener_cannot_afford_fee() {
     let ExecuteError::Violation(Violation::InvalidAcceptChannel(id, reason)) = &err else {
         panic!("unexpected error: {err:?}");
     };
-    assert_eq!(*id, temporary_channel_id);
+    assert_eq!(*id, TEMPORARY_CHANNEL_ID);
     assert!(
         reason.contains(
             "invalid open_channel: opener balance 100 sat cannot cover the commitment fee"
@@ -476,8 +537,6 @@ fn execute_recv_accept_channel_opener_cannot_afford_fee() {
 
 #[test]
 fn execute_recv_accept_channel_rejects_reuse_before_funding() {
-    let temporary_channel_id = TemporaryChannelId::new([0xbb; 32]);
-
     // Send the same `open_channel` a second time and receive another
     // `accept_channel` for it.
     let mut b = ProgramBuilder::new();
@@ -496,7 +555,7 @@ fn execute_recv_accept_channel_rejects_reuse_before_funding() {
     let ExecuteError::Violation(Violation::InvalidAcceptChannel(id, reason)) = &err else {
         panic!("unexpected error: {err:?}");
     };
-    assert_eq!(*id, temporary_channel_id);
+    assert_eq!(*id, TEMPORARY_CHANNEL_ID);
     assert!(reason.contains(
         "temporary_channel_id reuse: previous negotiation has not reached funding_created"
     ));
@@ -504,8 +563,6 @@ fn execute_recv_accept_channel_rejects_reuse_before_funding() {
 
 #[test]
 fn execute_recv_accept_channel_rejects_reused_our_pubkey() {
-    let temporary_channel_id = TemporaryChannelId::new([0xbb; 32]);
-
     // Echo back the opener's (our) `funding_pubkey` in the `accept_channel`.
     let oc = SampleOpenChannel::new(PointSource::Secret([0x11; 32]));
     let reused = oc.message.funding_pubkey;
@@ -524,7 +581,7 @@ fn execute_recv_accept_channel_rejects_reused_our_pubkey() {
     let ExecuteError::Violation(Violation::InvalidAcceptChannel(id, reason)) = &err else {
         panic!("unexpected error: {err:?}");
     };
-    assert_eq!(*id, temporary_channel_id);
+    assert_eq!(*id, TEMPORARY_CHANNEL_ID);
     assert!(reason.contains(&format!(
         "pubkey reuse: first_per_commitment_point {reused} reuses our key from instruction {}",
         open_channel.sent,
@@ -533,8 +590,6 @@ fn execute_recv_accept_channel_rejects_reused_our_pubkey() {
 
 #[test]
 fn execute_recv_accept_channel_rejects_reused_target_node_pubkey() {
-    let temporary_channel_id = TemporaryChannelId::new([0xbb; 32]);
-
     let oc = SampleOpenChannel::new(PointSource::Secret([0x11; 32]));
     let reused = sample_context().target_pubkey;
 
@@ -552,7 +607,7 @@ fn execute_recv_accept_channel_rejects_reused_target_node_pubkey() {
     let ExecuteError::Violation(Violation::InvalidAcceptChannel(id, reason)) = &err else {
         panic!("unexpected error: {err:?}");
     };
-    assert_eq!(*id, temporary_channel_id);
+    assert_eq!(*id, TEMPORARY_CHANNEL_ID);
     assert!(reason.contains(&format!(
         "pubkey reuse: first_per_commitment_point {reused} reuses target's node_pubkey on channel {}",
         TemporaryChannelId::ALL
@@ -561,8 +616,6 @@ fn execute_recv_accept_channel_rejects_reused_target_node_pubkey() {
 
 #[test]
 fn execute_recv_accept_channel_allows_reused_static_pubkeys() {
-    let first_id = TemporaryChannelId::new([0xbb; 32]);
-    let second_id = TemporaryChannelId::new([0xcc; 32]);
     let accept_channel = sample_accept_channel();
 
     // Run two negotiations with different temporary channel IDs. The second
@@ -571,27 +624,29 @@ fn execute_recv_accept_channel_allows_reused_static_pubkeys() {
     let mut b = ProgramBuilder::new();
     negotiate_channel(&mut b, &announced_open_channel());
     let mut second_open = announced_open_channel();
-    second_open.message.temporary_channel_id = second_id;
+    second_open.message.temporary_channel_id = SECOND_TEMPORARY_CHANNEL_ID;
     negotiate_channel(&mut b, &second_open);
 
     let mut fx = Fixture::new()
         .queue(&Message::AcceptChannel(accept_channel.clone()))
         .queue(&Message::AcceptChannel(AcceptChannel {
-            temporary_channel_id: second_id,
+            temporary_channel_id: SECOND_TEMPORARY_CHANNEL_ID,
             first_per_commitment_point: sample_pubkey(8),
             ..accept_channel
         }));
     fx.run(&b.build());
 
     assert_eq!(fx.queued_len(), 0);
-    assert!(fx.negotiation(&first_id).accept_channel.is_some());
-    assert!(fx.negotiation(&second_id).accept_channel.is_some());
+    for id in [TEMPORARY_CHANNEL_ID, SECOND_TEMPORARY_CHANNEL_ID] {
+        assert!(
+            fx.negotiation(&id).accept_channel.is_some(),
+            "no accept_channel recorded for {id}"
+        );
+    }
 }
 
 #[test]
 fn execute_recv_accept_channel_rejects_reused_target_pcp() {
-    let first_id = TemporaryChannelId::new([0xbb; 32]);
-    let second_id = TemporaryChannelId::new([0xcc; 32]);
     let accept_channel = sample_accept_channel();
 
     // Run two negotiations with different temporary channel IDs but the same
@@ -599,13 +654,13 @@ fn execute_recv_accept_channel_rejects_reused_target_pcp() {
     let mut b = ProgramBuilder::new();
     negotiate_channel(&mut b, &announced_open_channel());
     let mut second_open = announced_open_channel();
-    second_open.message.temporary_channel_id = second_id;
+    second_open.message.temporary_channel_id = SECOND_TEMPORARY_CHANNEL_ID;
     negotiate_channel(&mut b, &second_open);
 
     let err = Fixture::new()
         .queue(&Message::AcceptChannel(accept_channel.clone()))
         .queue(&Message::AcceptChannel(AcceptChannel {
-            temporary_channel_id: second_id,
+            temporary_channel_id: SECOND_TEMPORARY_CHANNEL_ID,
             ..accept_channel
         }))
         .run_err(&b.build());
@@ -613,9 +668,9 @@ fn execute_recv_accept_channel_rejects_reused_target_pcp() {
     let ExecuteError::Violation(Violation::InvalidAcceptChannel(id, reason)) = &err else {
         panic!("unexpected error: {err:?}");
     };
-    assert_eq!(*id, second_id);
+    assert_eq!(*id, SECOND_TEMPORARY_CHANNEL_ID);
     assert!(reason.contains(&format!(
-        "pubkey reuse: first_per_commitment_point {} reuses target's per-commitment point on channel {first_id} at commitment number 0",
+        "pubkey reuse: first_per_commitment_point {} reuses target's per-commitment point on channel {TEMPORARY_CHANNEL_ID} at commitment number 0",
         accept_channel.first_per_commitment_point,
     )));
 }
@@ -667,8 +722,7 @@ fn execute_recv_accept_channel_rejects_reused_target_channel_ready_pubkey() {
     };
 
     let mut b = ProgramBuilder::new();
-    let funding_created = send_funding_created(&mut b);
-    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    fund_channel(&mut b);
     b.append(Operation::MineBlocks(6), &[]);
     b.append(Operation::RecvChannelReady, &[]);
     negotiate_channel(&mut b, &announced_open_channel());
@@ -690,8 +744,6 @@ fn execute_recv_accept_channel_rejects_reused_target_channel_ready_pubkey() {
 
 #[test]
 fn execute_records_only_first_open_channel_for_duplicate_id_before_funding() {
-    let temporary_channel_id = TemporaryChannelId::new([0xbb; 32]);
-
     // First open_channel: funding_satoshis = 100_000.
     // Second open_channel: same temporary_channel_id, funding_satoshis = 200_000.
     let mut b = ProgramBuilder::new();
@@ -711,24 +763,23 @@ fn execute_records_only_first_open_channel_for_duplicate_id_before_funding() {
     assert_eq!(fx.sent_len(), 2);
     assert_eq!(fx.sent::<OpenChannel>(0).funding_satoshis, 100_000);
     assert_eq!(fx.sent::<OpenChannel>(1).funding_satoshis, 200_000);
-    let pending = fx.negotiation(&temporary_channel_id);
+    let pending = fx.negotiation(&TEMPORARY_CHANNEL_ID);
     assert_eq!(pending.open_channel.funding_satoshis, 100_000);
 }
 
 #[test]
 fn execute_records_open_channel_for_duplicate_id_after_funding() {
-    let temporary_channel_id = TemporaryChannelId::new([0xbb; 32]);
-
     // Negotiated open_channel: funding_satoshis = 10_000_000.
     // Second open_channel: same temporary_channel_id, funding_satoshis = 100_000.
     let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
     send_funding_created(&mut b);
     send_open_channel(&mut b, &announced_open_channel());
 
-    let mut fx = Fixture::new().with_negotiation(sample_funding_negotiation());
+    let mut fx = Fixture::new().queue(&Message::AcceptChannel(funded_accept_channel()));
     fx.run(&b.build());
 
-    let pending = fx.negotiation(&temporary_channel_id);
+    let pending = fx.negotiation(&TEMPORARY_CHANNEL_ID);
     assert_eq!(pending.open_channel.funding_satoshis, 100_000);
     assert!(pending.accept_channel.is_none());
     assert!(!pending.funding_built);
@@ -879,10 +930,8 @@ fn execute_lookup_short_channel_id_confirmed() {
     let broadcast_txid = fx.bitcoin().broadcast_calls[0].compute_txid();
     assert_eq!(fx.bitcoin().block_position_lookups[0], broadcast_txid);
 
-    // The mock returns block_height=800_042, tx_index=7 for a confirmed
-    // tx, and the funding output is always at vout 0.
     let ca: ChannelAnnouncement = fx.sent(0);
-    assert_eq!(ca.short_channel_id, ShortChannelId::new(800_042, 7, 0));
+    assert_eq!(ca.short_channel_id, FUNDING_SCID);
 }
 
 // LookupShortChannelId should produce the sentinel SCID (0/0/0) when the
@@ -955,16 +1004,32 @@ fn execute_create_funding_transaction_insufficient_funds() {
 }
 
 #[test]
+fn funding_signed_reply_matches_ldk_signature() {
+    // LDK computed this signature over the funding flow's commitment, so the
+    // derived reply matching it shows both implementations build the same
+    // commitment transaction.
+    let ldk_signature: Signature = "304402203dbf3dbf337b042a72576488c1fb019086089d8d790a47f652346cff2511b6e70220395fdf700cb82b0abfcfe8e0b7c822181f2ee72409c82c3ff8e04e36593662c7"
+        .parse()
+        .expect("valid DER signature");
+
+    let Message::FundingSigned(reply) = funding_signed_reply() else {
+        panic!("funding_signed_reply builds a funding_signed");
+    };
+
+    assert_eq!(reply.signature, ldk_signature);
+}
+
+#[test]
 fn execute_send_funding_created_and_recv_funding_signed() {
     // The acceptor replies with funding_signed carrying its signature over
     // the opener's commitment.
     let mut fx = recv_funding_signed_fixture();
-    fx.run(&send_funding_created_and_recv_funding_signed_program());
+    fx.run(&fund_channel_program());
 
-    assert_eq!(fx.sent_len(), 1);
-    let fc: FundingCreated = fx.sent(0);
+    assert_eq!(fx.sent_len(), 2);
+    let fc: FundingCreated = fx.sent(1);
 
-    assert_eq!(fc.temporary_channel_id, TemporaryChannelId::new([0xbb; 32]));
+    assert_eq!(fc.temporary_channel_id, TEMPORARY_CHANNEL_ID);
     assert_eq!(fc.funding_txid, funding_outpoint().txid);
     assert_eq!(fc.funding_output_index, 0);
 
@@ -983,7 +1048,7 @@ fn execute_send_funding_created_and_recv_funding_signed() {
         &[]
     ));
 
-    let pending = fx.negotiation(&TemporaryChannelId::new([0xbb; 32]));
+    let pending = fx.negotiation(&TEMPORARY_CHANNEL_ID);
     assert!(pending.funding_built);
     assert_eq!(fx.rpc().chain_syncs, 0);
 }
@@ -994,6 +1059,7 @@ fn execute_send_funding_created_uses_wire_funding_pubkey() {
     // constructed channel config, which uses the negotiated pubkeys. It
     // should only change the signature sent to the target.
     let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
     let funding = create_funding_tx(&mut b);
     b.append(Operation::BroadcastTransaction, &[funding.tx]);
     send_funding_created_with(&mut b, funding, funding.acceptor_privkey);
@@ -1001,7 +1067,7 @@ fn execute_send_funding_created_uses_wire_funding_pubkey() {
     // Signing with a key the peer did not negotiate marks the channel as
     // having sent an invalid signature, so receiving a `funding_signed` would
     // be a violation. We therefore stop after sending `funding_created`.
-    let mut fx = Fixture::new().with_negotiation(sample_funding_negotiation());
+    let mut fx = Fixture::new().queue(&Message::AcceptChannel(funded_accept_channel()));
     fx.run(&b.build());
 
     let secp = Secp256k1::new();
@@ -1030,6 +1096,7 @@ fn execute_send_funding_created_after_funding_built_does_not_track_channel() {
     };
 
     let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
     let first = send_funding_created(&mut b);
 
     // The opener's pubkey is used on both sides of the funding script, creating
@@ -1056,45 +1123,15 @@ fn execute_send_funding_created_after_funding_built_does_not_track_channel() {
 
     let mut fx = Fixture::new()
         .with_utxos(vec![sample_utxo(), second_utxo])
-        .with_negotiation(sample_funding_negotiation());
+        .queue(&Message::AcceptChannel(funded_accept_channel()));
     fx.run(&b.build());
 
     // The message still goes out, only the state tracking is suppressed.
-    assert_eq!(fx.sent_len(), 2);
+    assert_eq!(fx.sent_len(), 3);
     assert_eq!(fx.channel_states().len(), 1);
     // The tracked channel id derives from the first funding transaction's
     // outpoint.
     assert!(fx.channel_states().contains_key(&funding_channel_id()));
-}
-
-#[test]
-fn execute_send_funding_created_push_exceeds_funding() {
-    // A negotiated push_msat larger than the funding amount surfaces the
-    // commitment construction error.
-    let mut negotiation = sample_funding_negotiation();
-    negotiation.open_channel.push_msat = 20_000_000_000;
-    let err = Fixture::new()
-        .with_negotiation(negotiation)
-        .run_err(&send_funding_created_and_recv_funding_signed_program());
-    assert!(matches!(
-        err,
-        ExecuteError::Commitment(smite::channel_tx::CommitmentError::PushExceedsFunding)
-    ));
-}
-
-#[test]
-fn execute_send_funding_created_funding_msat_overflow() {
-    // A negotiated funding_satoshis of u64::MAX overflows when converted to
-    // millisatoshis.
-    let mut negotiation = sample_funding_negotiation();
-    negotiation.open_channel.funding_satoshis = u64::MAX;
-    let err = Fixture::new()
-        .with_negotiation(negotiation)
-        .run_err(&send_funding_created_and_recv_funding_signed_program());
-    assert!(matches!(
-        err,
-        ExecuteError::Commitment(smite::channel_tx::CommitmentError::FundingMsatOverflow)
-    ));
 }
 
 #[test]
@@ -1106,7 +1143,7 @@ fn execute_send_funding_created_no_open_channel() {
     fx.run(&send_funding_created_program());
 
     let fc: FundingCreated = fx.sent(0);
-    assert_eq!(fc.temporary_channel_id, TemporaryChannelId::new([0xbb; 32]));
+    assert_eq!(fc.temporary_channel_id, TEMPORARY_CHANNEL_ID);
     assert_eq!(fc.funding_txid, funding_outpoint().txid);
     assert_eq!(fc.funding_output_index, 0);
     assert_eq!(fc.signature, Signature::from_compact(&[0u8; 64]).unwrap());
@@ -1118,14 +1155,15 @@ fn execute_send_funding_created_no_accept_channel() {
     // The `accept_channel` has not been received yet, so we get a
     // `funding_created` with an all-zero signature and no recorded channel
     // state.
-    let mut negotiation = sample_funding_negotiation();
-    negotiation.accept_channel = None;
+    let mut b = ProgramBuilder::new();
+    send_open_channel(&mut b, &funded_open_channel());
+    send_funding_created(&mut b);
 
-    let mut fx = Fixture::new().with_negotiation(negotiation);
-    fx.run(&send_funding_created_program());
+    let mut fx = Fixture::new();
+    fx.run(&b.build());
 
-    let fc: FundingCreated = fx.sent(0);
-    assert_eq!(fc.temporary_channel_id, TemporaryChannelId::new([0xbb; 32]));
+    let fc: FundingCreated = fx.sent(1);
+    assert_eq!(fc.temporary_channel_id, TEMPORARY_CHANNEL_ID);
     assert_eq!(fc.funding_txid, funding_outpoint().txid);
     assert_eq!(fc.funding_output_index, 0);
     assert_eq!(fc.signature, Signature::from_compact(&[0u8; 64]).unwrap());
@@ -1137,9 +1175,16 @@ fn execute_recv_funding_signed_unknown_channel() {
     let channel_id = ChannelId::new([0xbb; 32]);
 
     let err = Fixture::new()
-        .with_negotiation(sample_funding_negotiation())
-        .queue(&funding_signed_reply(channel_id))
-        .run_err(&send_funding_created_and_recv_funding_signed_program());
+        .queue(&Message::AcceptChannel(funded_accept_channel()))
+        .queue(&Message::FundingSigned(FundingSigned {
+            channel_id,
+            ..funding_signed_for(
+                &funded_open_channel().message,
+                &funded_accept_channel(),
+                funding_outpoint(),
+            )
+        }))
+        .run_err(&fund_channel_program());
     let ExecuteError::Violation(Violation::InvalidFundingSigned(id, reason)) = &err else {
         panic!("unexpected error: {err:?}");
     };
@@ -1151,13 +1196,13 @@ fn execute_recv_funding_signed_unknown_channel() {
 fn execute_recv_funding_signed_invalid_signature() {
     let channel_id = funding_channel_id();
     let err = Fixture::new()
-        .with_negotiation(sample_funding_negotiation())
+        .queue(&Message::AcceptChannel(funded_accept_channel()))
         .queue(&Message::FundingSigned(FundingSigned {
             channel_id,
             signature: Signature::from_compact(&[0u8; 64])
                 .expect("zero bytes parse as a signature"),
         }))
-        .run_err(&send_funding_created_and_recv_funding_signed_program());
+        .run_err(&fund_channel_program());
     let ExecuteError::Violation(Violation::InvalidFundingSigned(id, reason)) = &err else {
         panic!("unexpected error: {err:?}");
     };
@@ -1169,12 +1214,13 @@ fn execute_recv_funding_signed_invalid_signature() {
 fn execute_send_error_keeps_in_flight_funding_signed_validation() {
     let channel_id = funding_channel_id();
     let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
     let funding_created = send_funding_created(&mut b);
     send_error(&mut b, channel_id);
     b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
 
     let mut fx = Fixture::new()
-        .with_negotiation(sample_funding_negotiation())
+        .queue(&Message::AcceptChannel(funded_accept_channel()))
         .queue(&Message::FundingSigned(FundingSigned {
             channel_id,
             signature: Signature::from_compact(&[0u8; 64])
@@ -1198,6 +1244,7 @@ fn execute_recv_funding_signed_after_invalid_funding_created() {
     // opener's, so the signature does not match the `funding_pubkey` negotiated
     // in `open_channel`.
     let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
     let funding = create_funding_tx(&mut b);
     let funding_created = send_funding_created_with(&mut b, funding, funding.acceptor_privkey);
     b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
@@ -1217,13 +1264,12 @@ fn execute_recv_funding_signed_duplicate() {
     // Resend the same `funding_created`, which maps to the same channel, and
     // receive a valid `funding_signed` for each.
     let mut b = ProgramBuilder::new();
-    let first = send_funding_created(&mut b);
-    b.append(Operation::RecvFundingSigned, &[first.sent]);
-    let second = send_funding_created_with(&mut b, first.tx, first.tx.opener_privkey);
+    let tx = fund_channel(&mut b).funding_created.tx;
+    let second = send_funding_created_with(&mut b, tx, tx.opener_privkey);
     b.append(Operation::RecvFundingSigned, &[second.sent]);
 
     let err = recv_funding_signed_fixture()
-        .queue(&funding_signed_reply(channel_id))
+        .queue(&funding_signed_reply())
         .run_err(&b.build());
     let ExecuteError::Violation(Violation::InvalidFundingSigned(id, reason)) = &err else {
         panic!("unexpected error: {err:?}");
@@ -1237,16 +1283,15 @@ fn execute_send_channel_ready() {
     let channel_id = funding_channel_id();
     let alias = ShortChannelId::new(538_532, 845, 1);
     let mut b = ProgramBuilder::new();
-    let funding_created = send_funding_created(&mut b);
-    let funded_channel_id = b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    let funded = fund_channel(&mut b);
     let alias_scid = b.append(Operation::LoadShortChannelId(alias.as_u64()), &[]);
     b.append(
         Operation::SendChannelReady {
             include_alias: false,
         },
         &[
-            funded_channel_id,
-            funding_created.tx.opener_pubkey,
+            funded.channel_id,
+            funded.funding_created.tx.opener_pubkey,
             alias_scid,
         ],
     );
@@ -1255,8 +1300,8 @@ fn execute_send_channel_ready() {
             include_alias: true,
         },
         &[
-            funded_channel_id,
-            funding_created.tx.acceptor_pubkey,
+            funded.channel_id,
+            funded.funding_created.tx.acceptor_pubkey,
             alias_scid,
         ],
     );
@@ -1264,25 +1309,26 @@ fn execute_send_channel_ready() {
     let mut fx = recv_funding_signed_fixture();
     fx.run(&b.build());
 
-    // The instructions send 1 `funding_created` and 2 `channel_ready` messages.
-    assert_eq!(fx.sent_len(), 3);
+    // The instructions send 1 `open_channel`, 1 `funding_created` and 2
+    // `channel_ready` messages.
+    assert_eq!(fx.sent_len(), 4);
+
+    // The two `channel_ready`s carry the opener's and acceptor's funding
+    // pubkeys as their points.
+    let secp = Secp256k1::new();
+    let expected_pcp1 = PublicKey::from_secret_key(&secp, &opener_funding_sk());
+    let expected_pcp2 = PublicKey::from_secret_key(&secp, &acceptor_funding_sk());
 
     // The first channel_ready was sent with include_alias = false, so it must
     // not carry the short_channel_id TLV.
-    let cr1: ChannelReady = fx.sent(1);
-    let expected_pcp1 =
-        PublicKey::from_str("023da092f6980e58d2c037173180e9a465476026ee50f96695963e8efe436f54eb")
-            .unwrap();
+    let cr1: ChannelReady = fx.sent(2);
     assert_eq!(cr1.channel_id, channel_id);
     assert_eq!(cr1.second_per_commitment_point, expected_pcp1);
     assert!(cr1.tlvs.short_channel_id.is_none());
 
     // The second channel_ready was sent with include_alias = true, so it must
     // carry the alias SCID we loaded in its short_channel_id TLV.
-    let cr2: ChannelReady = fx.sent(2);
-    let expected_pcp2 =
-        PublicKey::from_str("030e9f7b623d2ccc7c9bd44d66d5ce21ce504c0acf6385a132cec6d3c39fa711c1")
-            .unwrap();
+    let cr2: ChannelReady = fx.sent(3);
     assert_eq!(cr2.channel_id, channel_id);
     assert_eq!(cr2.second_per_commitment_point, expected_pcp2);
     assert_eq!(cr2.tlvs.short_channel_id, Some(alias));
@@ -1341,16 +1387,15 @@ fn execute_send_shutdown_empty_scriptpubkey() {
 fn execute_send_error_forgets_funded_channel() {
     let channel_id = funding_channel_id();
     let mut b = ProgramBuilder::new();
-    let funding_created = send_funding_created(&mut b);
-    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    fund_channel(&mut b);
     send_error(&mut b, channel_id);
 
     let mut fx = recv_funding_signed_fixture();
     fx.run(&b.build());
 
     assert!(fx.channel_states().is_empty());
-    assert_eq!(fx.sent_len(), 2);
-    let error: smite::bolt::Error = fx.sent(1);
+    assert_eq!(fx.sent_len(), 3);
+    let error: smite::bolt::Error = fx.sent(2);
     assert_eq!(error.channel_id, channel_id);
     assert_eq!(error.data, [] as [u8; 0]);
 }
@@ -1359,31 +1404,29 @@ fn execute_send_error_forgets_funded_channel() {
 fn execute_send_error_for_unknown_channel_leaves_state_unchanged() {
     let channel_id = ChannelId::new([0xcc; 32]);
     let mut b = ProgramBuilder::new();
-    let funding_created = send_funding_created(&mut b);
-    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    fund_channel(&mut b);
     send_error(&mut b, channel_id);
 
     let mut fx = recv_funding_signed_fixture();
     fx.run(&b.build());
 
     assert!(fx.channel_states().contains_key(&funding_channel_id()));
-    assert_eq!(fx.sent_len(), 2);
-    let error: smite::bolt::Error = fx.sent(1);
+    assert_eq!(fx.sent_len(), 3);
+    let error: smite::bolt::Error = fx.sent(2);
     assert_eq!(error.channel_id, channel_id);
 }
 
 #[test]
 fn execute_send_error_for_all_channels_forgets_funded_channels() {
     let mut b = ProgramBuilder::new();
-    let funding_created = send_funding_created(&mut b);
-    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    fund_channel(&mut b);
     send_error(&mut b, ChannelId::ALL);
 
     let mut fx = recv_funding_signed_fixture();
     fx.run(&b.build());
 
     assert!(fx.channel_states().is_empty());
-    let error: smite::bolt::Error = fx.sent(1);
+    let error: smite::bolt::Error = fx.sent(2);
     assert_eq!(error.channel_id, ChannelId::ALL);
 }
 
@@ -1415,45 +1458,43 @@ fn execute_recv_accept_channel_in_flight_when_error_sent() {
 fn execute_send_warning_does_not_change_channel_state() {
     let channel_id = funding_channel_id();
     let mut b = ProgramBuilder::new();
-    let funding_created = send_funding_created(&mut b);
-    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    fund_channel(&mut b);
     send_warning(&mut b, channel_id);
 
     let mut fx = recv_funding_signed_fixture();
     fx.run(&b.build());
 
     assert!(fx.channel_states().contains_key(&channel_id));
-    assert_eq!(fx.sent_len(), 2);
-    let warning: smite::bolt::Warning = fx.sent(1);
+    assert_eq!(fx.sent_len(), 3);
+    let warning: smite::bolt::Warning = fx.sent(2);
     assert_eq!(warning.channel_id, channel_id);
     assert_eq!(warning.data, [] as [u8; 0]);
 }
 
 #[test]
 fn execute_recv_channel_ready_invalid_funding_outpoint_is_noop() {
-    // Corrupt the negotiated acceptor funding pubkey so the broadcast funding
-    // transaction's output no longer pays the negotiated 2-of-2 script,
-    // marking the funding outpoint invalid.
+    // The target negotiates a funding pubkey that differs from what we use for
+    // the funding outpoint's 2-of-2 script, so the executor marks the funding
+    // outpoint as invalid and doesn't expect a `channel_ready` response.
     //
-    // We corrupt the acceptor's and not the opener's, since the latter would no
-    // longer match the resolved opener private key and so also set
+    // We change the acceptor's key and not the opener's, since the latter would
+    // no longer match the opener private key we sign with and so also set
     // `sent_invalid_signature`, leaving the invalid funding outpoint gate
     // unreached.
-    let mut negotiation = sample_funding_negotiation();
-    negotiation
-        .accept_channel
-        .as_mut()
-        .expect("accept_channel must be present")
-        .funding_pubkey = sample_pubkey(1);
+    let accept_channel = AcceptChannel {
+        funding_pubkey: sample_pubkey(1),
+        ..funded_accept_channel()
+    };
 
-    // The corrupted pubkey changes the funding script, so our precomputed
+    // The changed pubkey modifies the funding script, so our precomputed
     // funding_signed signature will no longer verify correctly. That
     // exchange is not what this test is about, so we neither queue the
     // funding_signed nor receive it.
     let mut fx = Fixture::new()
-        .with_negotiation(negotiation)
+        .queue(&Message::AcceptChannel(accept_channel))
         .queue(&channel_ready_reply(sample_pubkey(1)));
     let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
     send_funding_created(&mut b);
     b.append(Operation::MineBlocks(8), &[]);
     b.append(Operation::RecvChannelReady, &[]);
@@ -1469,6 +1510,7 @@ fn execute_recv_channel_ready_invalid_funding_outpoint_is_noop() {
     assert!(!state.was_funding_mined_prematurely);
     assert!(!state.sent_invalid_signature);
     assert!(state.next_counterparty_per_commitment_point().is_none());
+    assert!(state.received_channel_ready_point.is_none());
     assert_eq!(fx.queued_len(), 1);
 }
 
@@ -1476,8 +1518,8 @@ fn execute_recv_channel_ready_invalid_funding_outpoint_is_noop() {
 fn execute_recv_channel_ready_below_minimum_depth_is_noop() {
     let (mut fx, _) = recv_channel_ready_fixture();
 
-    // Mine one block fewer than the `minimum_depth` negotiated in `accept_channel` by
-    // `sample_funding_negotiation()`.
+    // Mine one block fewer than the `minimum_depth` negotiated in
+    // `funded_accept_channel()`.
     // With fewer than the negotiated `minimum_depth` confirmations the target
     // does not yet owe us a `channel_ready`, so `RecvChannelReady` must be a
     // no-op.
@@ -1491,6 +1533,7 @@ fn execute_recv_channel_ready_below_minimum_depth_is_noop() {
     assert!(!state.was_funding_mined_prematurely);
     assert!(!state.sent_invalid_signature);
     assert!(state.next_counterparty_per_commitment_point().is_none());
+    assert!(state.received_channel_ready_point.is_none());
     assert_eq!(fx.queued_len(), 1);
 }
 
@@ -1498,8 +1541,7 @@ fn execute_recv_channel_ready_below_minimum_depth_is_noop() {
 fn execute_recv_channel_ready_at_minimum_depth_records_point() {
     let (mut fx, target_pcp) = recv_channel_ready_fixture();
 
-    // Mine exactly the `minimum_depth` negotiated in `accept_channel` by
-    // `sample_funding_negotiation()`.
+    // Mine exactly the `minimum_depth` negotiated in `funded_accept_channel()`.
     // At the negotiated `minimum_depth` confirmations the target owes us a
     // `channel_ready`, which `RecvChannelReady` receives and records.
     fx.run(&recv_channel_ready_program(6));
@@ -1512,6 +1554,7 @@ fn execute_recv_channel_ready_at_minimum_depth_records_point() {
         *state.next_counterparty_per_commitment_point(),
         Some(target_pcp)
     );
+    assert_eq!(state.received_channel_ready_point, Some(target_pcp));
     assert_eq!(fx.queued_len(), 0);
 }
 
@@ -1520,6 +1563,7 @@ fn execute_recv_channel_ready_funding_mined_prematurely_is_noop() {
     let (mut fx, _) = recv_channel_ready_fixture();
 
     let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
     let funding = create_funding_tx(&mut b);
     b.append(Operation::BroadcastTransaction, &[funding.tx]);
     // Mine past the negotiated `minimum_depth` *before* sending
@@ -1541,6 +1585,7 @@ fn execute_recv_channel_ready_funding_mined_prematurely_is_noop() {
     assert!(state.was_funding_mined_prematurely);
     assert!(!state.sent_invalid_signature);
     assert!(state.next_counterparty_per_commitment_point().is_none());
+    assert!(state.received_channel_ready_point.is_none());
     assert_eq!(fx.queued_len(), 1);
 }
 
@@ -1549,6 +1594,7 @@ fn execute_recv_channel_ready_invalid_signature_is_noop() {
     let (mut fx, _) = recv_channel_ready_fixture();
 
     let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
     let funding = create_funding_tx(&mut b);
     b.append(Operation::BroadcastTransaction, &[funding.tx]);
     // Sign the commitment with the acceptor's private key instead of the
@@ -1573,7 +1619,99 @@ fn execute_recv_channel_ready_invalid_signature_is_noop() {
     assert!(!state.was_funding_mined_prematurely);
     assert!(state.sent_invalid_signature);
     assert!(state.next_counterparty_per_commitment_point().is_none());
+    assert!(state.received_channel_ready_point.is_none());
     assert_eq!(fx.queued_len(), 2);
+}
+
+#[test]
+fn execute_recv_channel_ready_resend_with_new_alias() {
+    let target_pcp = sample_pubkey(9);
+
+    // Instead of a `channel_ready` for the second channel, the target resends
+    // the first channel's with a different alias but otherwise identical
+    // contents.
+    let mut fx = recv_two_funding_signed_fixture()
+        .queue(&channel_ready_reply(target_pcp))
+        .queue(&Message::ChannelReady(ChannelReady {
+            channel_id: funding_channel_id(),
+            second_per_commitment_point: target_pcp,
+            tlvs: ChannelReadyTlvs {
+                short_channel_id: Some(ShortChannelId::from_u64(0)),
+            },
+        }));
+    fx.run(&recv_two_channel_ready_program());
+
+    // The `channel_ready` was consumed and the target's next per-commitment
+    // point is now recorded.
+    let state = fx.channel_state(&funding_channel_id());
+    assert_eq!(
+        *state.next_counterparty_per_commitment_point(),
+        Some(target_pcp)
+    );
+    assert_eq!(state.received_channel_ready_point, Some(target_pcp));
+    assert_eq!(fx.queued_len(), 0);
+}
+
+#[test]
+fn execute_recv_channel_ready_rejects_alias_reused_by_another_channel() {
+    // The second channel's `channel_ready` advertises the alias the first
+    // channel already advertised.
+    let alias = ShortChannelId::from_u64(42);
+    let err = recv_two_funding_signed_fixture()
+        .queue(&Message::ChannelReady(ChannelReady {
+            channel_id: funding_channel_id(),
+            second_per_commitment_point: sample_pubkey(7),
+            tlvs: ChannelReadyTlvs {
+                short_channel_id: Some(alias),
+            },
+        }))
+        .queue(&Message::ChannelReady(ChannelReady {
+            channel_id: second_funding_channel_id(),
+            second_per_commitment_point: sample_pubkey(8),
+            tlvs: ChannelReadyTlvs {
+                short_channel_id: Some(alias),
+            },
+        }))
+        .run_err(&recv_two_channel_ready_program());
+
+    let ExecuteError::Violation(Violation::InvalidChannelReady(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, second_funding_channel_id());
+    assert!(reason.contains(&format!(
+        "short_channel_id alias {alias} reuses the short_channel_id of channel {}",
+        funding_channel_id(),
+    )));
+}
+
+#[test]
+fn execute_recv_channel_ready_rejects_alias_matching_another_channels_scid() {
+    // The second channel advertises an alias matching the first channel's real
+    // short channel ID.
+    let alias = FUNDING_SCID;
+    let err = recv_two_funding_signed_fixture()
+        .queue(&Message::ChannelReady(ChannelReady {
+            channel_id: funding_channel_id(),
+            second_per_commitment_point: sample_pubkey(7),
+            tlvs: ChannelReadyTlvs::default(),
+        }))
+        .queue(&Message::ChannelReady(ChannelReady {
+            channel_id: second_funding_channel_id(),
+            second_per_commitment_point: sample_pubkey(8),
+            tlvs: ChannelReadyTlvs {
+                short_channel_id: Some(alias),
+            },
+        }))
+        .run_err(&recv_two_channel_ready_program());
+
+    let ExecuteError::Violation(Violation::InvalidChannelReady(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, second_funding_channel_id());
+    assert!(reason.contains(&format!(
+        "short_channel_id alias {alias} reuses the short_channel_id of channel {}",
+        funding_channel_id(),
+    )));
 }
 
 #[test]
@@ -1582,8 +1720,7 @@ fn execute_recv_channel_ready_already_recorded_is_noop() {
     let mut fx = fx.queue(&Message::AcceptChannel(sample_accept_channel()));
 
     let mut b = ProgramBuilder::new();
-    let funding_created = send_funding_created(&mut b);
-    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    fund_channel(&mut b);
     b.append(Operation::MineBlocks(6), &[]);
     // The target's `channel_ready` arrives before this `accept_channel`, so
     // `RecvAcceptChannel` records it.
@@ -1601,8 +1738,69 @@ fn execute_recv_channel_ready_already_recorded_is_noop() {
         *state.next_counterparty_per_commitment_point(),
         Some(target_pcp)
     );
+    assert_eq!(state.received_channel_ready_point, Some(target_pcp));
     assert!(state.funding_signed_received);
     assert_eq!(fx.queued_len(), 0);
+}
+
+#[test]
+fn execute_recv_channel_ready_resend_rejects_changed_point() {
+    let (fx, target_pcp) = recv_channel_ready_fixture();
+    let changed = sample_pubkey(8);
+
+    // After the target's first `channel_ready` is received, it resends one for
+    // the same channel with a different `second_per_commitment_point`.
+    //
+    // `RecvChannelReady` becomes a no-op after the first expected
+    // `channel_ready` has been recorded, so we negotiate a second unrelated
+    // channel whose `RecvAcceptChannel` receives the `channel_ready` implicitly.
+    let mut b = ProgramBuilder::new();
+    fund_channel(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    b.append(Operation::RecvChannelReady, &[]);
+    negotiate_channel(&mut b, &announced_open_channel());
+
+    let err = fx
+        .queue(&channel_ready_reply(changed))
+        .queue(&Message::AcceptChannel(sample_accept_channel()))
+        .run_err(&b.build());
+
+    let ExecuteError::Violation(Violation::InvalidChannelReady(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains(&format!(
+        "channel_ready resend changed second_per_commitment_point from {target_pcp} to {changed}"
+    )));
+}
+
+#[test]
+fn execute_recv_channel_ready_rejects_below_minimum_depth() {
+    let (fx, _) = recv_channel_ready_fixture();
+
+    // Mine one block fewer than the `minimum_depth` negotiated in
+    // `accept_channel`. The target's `channel_ready` arrives early, which means
+    // `RecvChannelReady` acts as a no-op and won't wait for it. Instead we
+    // negotiate a second unrelated channel whose `RecvAcceptChannel` receives
+    // the `channel_ready` implicitly.
+    let mut b = ProgramBuilder::new();
+    fund_channel(&mut b);
+    b.append(Operation::MineBlocks(5), &[]);
+    negotiate_channel(&mut b, &announced_open_channel());
+
+    let err = fx
+        .queue(&Message::AcceptChannel(sample_accept_channel()))
+        .run_err(&b.build());
+
+    let ExecuteError::Violation(Violation::InvalidChannelReady(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(
+        reason.contains(
+            "channel_ready received with 5 funding confirmation(s), below minimum_depth 6"
+        )
+    );
 }
 
 #[test]
@@ -1613,10 +1811,33 @@ fn execute_recv_implicit_channel_ready_unknown_channel() {
         .queue(&channel_ready_reply(sample_pubkey(1)))
         .queue(&Message::AcceptChannel(sample_accept_channel()))
         .run_err(&negotiate_channel_program(&announced_open_channel()));
-    let ExecuteError::Violation(Violation::UnknownChannel(id)) = &err else {
+    let ExecuteError::Violation(Violation::InvalidChannelReady(id, reason)) = &err else {
         panic!("unexpected error: {err:?}");
     };
     assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains("unknown channel_id: no channel is tracked for it"));
+}
+
+#[test]
+fn execute_recv_channel_ready_without_funding_signed() {
+    // The target answers our `funding_created` with a `channel_ready` instead
+    // of the `funding_signed` we need to hold a valid commitment transaction.
+    let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
+    send_funding_created(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    b.append(Operation::RecvChannelReady, &[]);
+
+    let err = Fixture::new()
+        .queue(&Message::AcceptChannel(funded_accept_channel()))
+        .queue(&channel_ready_reply(sample_pubkey(7)))
+        .run_err(&b.build());
+
+    let ExecuteError::Violation(Violation::InvalidChannelReady(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains("no funding_signed was received for this channel"));
 }
 
 #[test]
@@ -1633,6 +1854,91 @@ fn execute_recv_channel_ready_unexpected_message() {
             got: MessageType::INIT,
         }
     ));
+}
+
+#[test]
+fn execute_recv_channel_ready_rejects_reused_our_pubkey() {
+    // The target's `channel_ready` reuses a pubkey we revealed in our
+    // `open_channel`.
+    let reused = funded_open_channel().message.funding_pubkey;
+
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    b.append(Operation::RecvChannelReady, &[]);
+
+    let err = recv_funding_signed_fixture()
+        .queue(&channel_ready_reply(reused))
+        .run_err(&b.build());
+
+    let ExecuteError::Violation(Violation::InvalidChannelReady(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains(&format!(
+        "second_per_commitment_point {reused} reuses our key from instruction {}",
+        funded.negotiated.open_channel.sent,
+    )));
+}
+
+#[test]
+fn execute_recv_channel_ready_rejects_reused_target_static_pubkey() {
+    // The target's `channel_ready` reuses a static pubkey it revealed in its
+    // `accept_channel`. A distinct key in a non-first field shows every static
+    // pubkey is recorded, not just `funding_pubkey`.
+    let accept_channel = AcceptChannel {
+        delayed_payment_basepoint: sample_pubkey(11),
+        ..funded_accept_channel()
+    };
+    let reused = accept_channel.delayed_payment_basepoint;
+
+    let err = Fixture::new()
+        .queue(&Message::AcceptChannel(accept_channel))
+        .queue(&funding_signed_reply())
+        .queue(&channel_ready_reply(reused))
+        .run_err(&recv_channel_ready_program(6));
+
+    let ExecuteError::Violation(Violation::InvalidChannelReady(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains(&format!(
+        "second_per_commitment_point {reused} reuses target's delayed_payment_basepoint on channel {TEMPORARY_CHANNEL_ID}"
+    )));
+}
+
+#[test]
+fn execute_recv_channel_ready_rejects_reused_our_channel_ready_pubkey() {
+    let our_sk = SecretKey::from_slice(&[0x42; 32]).expect("valid secret key");
+    let reused = PublicKey::from_secret_key(&Secp256k1::new(), &our_sk);
+
+    // Send a `channel_ready` revealing a point we hold the secret for, then the
+    // target's `channel_ready` reuses it.
+    let mut b = ProgramBuilder::new();
+    let channel_id = fund_channel(&mut b).channel_id;
+    b.append(Operation::MineBlocks(6), &[]);
+    let sk = b.append(Operation::LoadPrivateKey(our_sk.secret_bytes()), &[]);
+    let our_point = b.append(Operation::DerivePoint, &[sk]);
+    let alias = b.append(Operation::LoadShortChannelId(0), &[]);
+    let sent_channel_ready = b.append(
+        Operation::SendChannelReady {
+            include_alias: true,
+        },
+        &[channel_id, our_point, alias],
+    );
+    b.append(Operation::RecvChannelReady, &[]);
+
+    let err = recv_funding_signed_fixture()
+        .queue(&channel_ready_reply(reused))
+        .run_err(&b.build());
+
+    let ExecuteError::Violation(Violation::InvalidChannelReady(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains(&format!(
+        "second_per_commitment_point {reused} reuses our key from instruction {sent_channel_ready}"
+    )));
 }
 
 // -- extract_field tests --
@@ -1682,7 +1988,7 @@ fn extract_channel_id() {
     let ac = sample_accept_channel();
     assert_eq!(
         extract_field(&ac, AcceptChannelField::TemporaryChannelId),
-        Variable::ChannelId(TemporaryChannelId::new([0xbb; 32]))
+        Variable::ChannelId(TEMPORARY_CHANNEL_ID)
     );
 }
 

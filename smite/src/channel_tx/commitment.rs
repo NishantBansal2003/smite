@@ -1,7 +1,7 @@
 //! BOLT 3 commitment transaction construction and signing.
 
 use super::funding::build_funding_witness_script;
-use crate::bolt::{Features, ShortChannelId};
+use crate::bolt::{AcceptChannel, Features, OpenChannel};
 
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::ripemd160::Hash as Ripemd160;
@@ -72,7 +72,7 @@ pub enum Side {
     Acceptor,
 }
 
-/// Holder's identity and funding secret for the commitment.
+/// Holder's identity and funding/HTLC secrets for the commitment.
 pub struct HolderIdentity {
     /// Whether the holder is the channel opener or acceptor.
     pub side: Side,
@@ -194,8 +194,7 @@ pub struct CommitmentState {
     /// represented as separate outputs in the commitment transaction, so those
     /// values are already deducted from these balance values.
     pub opener_balance_msat: u64,
-    /// Amount allocated to the acceptor in millisatoshis. Represents the balance
-    /// before subtraction of fees, and anchors outputs. In-flight HTLCs are
+    /// Amount allocated to the acceptor in millisatoshis. In-flight HTLCs are
     /// represented as separate outputs in the commitment transaction, so those
     /// values are already deducted from these balance values.
     pub acceptor_balance_msat: u64,
@@ -263,9 +262,9 @@ pub struct CommitmentHtlcOutput {
 /// State of both sides' commitments.
 pub struct ChannelCommitments {
     /// State of the opener's commitment.
-    pub opener_state: CommitmentState,
+    opener: CommitmentState,
     /// State of the acceptor's commitment.
-    pub acceptor_state: CommitmentState,
+    acceptor: CommitmentState,
 }
 
 /// Signatures a closer sends in `closing_complete`, one per output set the
@@ -343,95 +342,6 @@ struct BuiltHtlcTx {
     tx: Transaction,
 }
 
-/// State of a single channel, including its static configuration, holder
-/// identity, and the state of each side's commitment.
-#[allow(clippy::struct_excessive_bools)] // Independent flags, not a state machine
-pub struct ChannelState {
-    /// Channel configuration established at channel creation and unchanged
-    /// for the lifetime of the channel.
-    pub config: ChannelConfig,
-    /// Holder-specific identity data (channel side and funding secret) used to
-    /// sign commitment transactions and verify the counterparty's signatures.
-    pub holder: HolderIdentity,
-    /// State of each side's commitment, updated as commitments are exchanged and
-    /// revoked.
-    pub commitments: ChannelCommitments,
-    /// HTLC updates not yet applied to both sides' commitments, moved along
-    /// as commitments are signed and revoked.
-    pub htlc_updates: ChannelHtlcUpdates,
-    /// Opener's next per-commitment point used to build its next commitment,
-    /// revealed by `channel_ready` and then each `revoke_and_ack`. `None` until
-    /// known.
-    pub opener_next_per_commitment_point: Option<PublicKey>,
-    /// Acceptor's next per-commitment point used to build its next commitment,
-    /// revealed by `channel_ready` and then each `revoke_and_ack`. `None` until
-    /// known.
-    pub acceptor_next_per_commitment_point: Option<PublicKey>,
-    /// Whether the on-chain output at the advertised funding outpoint matches
-    /// the negotiated funding script and amount.
-    pub is_funding_outpoint_valid: bool,
-    /// Whether the funding transaction was already mined when we sent
-    /// `funding_created`. Some targets only watch for the funding confirmation
-    /// after the block height at which they receive `funding_created`, so they
-    /// may never observe it and never send `channel_ready`.
-    pub was_funding_mined_prematurely: bool,
-    /// Whether we have ever sent a signature the peer was required to reject,
-    /// such as a `funding_created`, `commitment_signed`, or HTLC signature etc.
-    /// it cannot verify. Set on the first occurrence and never cleared, since
-    /// BOLT 2 requires the peer to fail the channel or disconnect in response,
-    /// any subsequent positive response is therefore a violation.
-    pub sent_invalid_signature: bool,
-    /// Whether a `funding_signed` has already been accepted for this channel.
-    /// Any later one means the target re-signed a channel it already funded.
-    pub funding_signed_received: bool,
-    /// The channel a later `funding_created` for the same funding outpoint, and
-    /// so the same `channel_id`, opened on another negotiation before any
-    /// `funding_signed` arrived. The target may answer either one, so which of
-    /// the two this `channel_id` refers to is only settled by the
-    /// `funding_signed` signature.
-    pub colliding_channel: Option<Box<ChannelState>>,
-    /// Whether we reconnected after sending `funding_created` and before any
-    /// `funding_signed` arrived. BOLT 2 lets the acceptor forget a channel it
-    /// has not sent `funding_signed` for, so a later `funding_created` for the
-    /// same funding outpoint may open a new channel under this `channel_id`.
-    pub reconnected_before_funding_signed: bool,
-    /// Alias `short_channel_id` the counterparty's `channel_ready` asked us to
-    /// use for this channel, if it sent one. Channel types negotiating
-    /// `option_scid_alias` refuse to route over anything else.
-    pub counterparty_scid_alias: Option<ShortChannelId>,
-    /// Points for the holder's commitment #1 that a repeated `channel_ready`
-    /// advertised after the one recorded as the holder's next point.
-    ///
-    /// BOLT 2 lets only the alias differ between `channel_ready`s, and says
-    /// nothing of which point a receiver keeps when they conflict: eclair keeps
-    /// the last it receives before the funding confirms, LDK rejects the
-    /// conflict. The counterparty may therefore sign commitment #1 with any of
-    /// them.
-    pub alternative_holder_points: Vec<PublicKey>,
-    /// `next_per_commitment_point` of a `revoke_and_ack` we sent while owing
-    /// none, awaiting the counterparty's next `commitment_signed`.
-    ///
-    /// A counterparty processes our messages in order, but may send its own
-    /// `commitment_signed` before it reaches that `revoke_and_ack`, e.g. when
-    /// it buffered our messages until its channel became active. It then
-    /// takes the `revoke_and_ack` as revoking the commitment it just signed.
-    pub unowed_revocation_point: Option<PublicKey>,
-    /// The last `per_commitment_secret` the counterparty revealed to us in a
-    /// `revoke_and_ack`, or `None` if it has revealed none. A
-    /// `channel_reestablish` we send echoes it as `your_last_per_commitment_secret`
-    /// (all zeroes when `None`), which BOLT 2 data-loss protection requires:
-    /// the correct value is only known at runtime, so no IR parameter can
-    /// supply it.
-    pub counterparty_last_revealed_secret: Option<[u8; 32]>,
-    /// Counterparty signatures for the current holder commitment, retained so
-    /// it can be broadcast on-chain. `None` until the first `commitment_signed`.
-    pub holder_commitment_sig: Option<HolderCommitmentSig>,
-    /// Holder commitments superseded by later ones, retained with the
-    /// counterparty's signatures so a revoked commitment can be broadcast,
-    /// oldest first.
-    pub revoked_holder_commitments: Vec<SignedHolderCommitment>,
-}
-
 impl Side {
     /// Returns the counterparty side.
     #[must_use]
@@ -446,215 +356,14 @@ impl Side {
 impl HolderIdentity {
     /// Returns the counterparty side.
     #[must_use]
-    fn counterparty_side(&self) -> Side {
+    pub fn counterparty_side(&self) -> Side {
         self.side.other()
-    }
-}
-
-impl ChannelState {
-    /// Constructs a channel state with both next per-commitment points unknown.
-    #[must_use]
-    pub fn new(
-        config: ChannelConfig,
-        holder: HolderIdentity,
-        commitments: ChannelCommitments,
-        is_funding_outpoint_valid: bool,
-        was_funding_mined_prematurely: bool,
-        sent_invalid_signature: bool,
-    ) -> Self {
-        Self {
-            config,
-            holder,
-            commitments,
-            htlc_updates: ChannelHtlcUpdates::default(),
-            opener_next_per_commitment_point: None,
-            acceptor_next_per_commitment_point: None,
-            is_funding_outpoint_valid,
-            was_funding_mined_prematurely,
-            sent_invalid_signature,
-            funding_signed_received: false,
-            colliding_channel: None,
-            reconnected_before_funding_signed: false,
-            counterparty_scid_alias: None,
-            alternative_holder_points: Vec::new(),
-            unowed_revocation_point: None,
-            counterparty_last_revealed_secret: None,
-            holder_commitment_sig: None,
-            revoked_holder_commitments: Vec::new(),
-        }
-    }
-
-    /// Records the counterparty's signatures for the current holder commitment,
-    /// overwriting any previously stored for it.
-    pub fn set_holder_commitment_sig(&mut self, sig: HolderCommitmentSig) {
-        self.holder_commitment_sig = Some(sig);
-    }
-
-    /// Snapshots the current holder commitment and its signatures as revoked
-    /// before the holder advances to the next one. Does nothing if the current
-    /// commitment was never signed by the counterparty.
-    pub fn snapshot_revoked_holder_commitment(&mut self) {
-        if let Some(sig) = self.holder_commitment_sig.clone() {
-            let state = self.holder_commitment_state().clone();
-            self.revoked_holder_commitments
-                .push(SignedHolderCommitment { state, sig });
-        }
-    }
-
-    /// Returns the current holder commitment and its counterparty signatures,
-    /// or `None` if the counterparty has not signed it yet.
-    #[must_use]
-    pub fn current_holder_commitment(&self) -> Option<(&CommitmentState, &HolderCommitmentSig)> {
-        Some((
-            self.holder_commitment_state(),
-            self.holder_commitment_sig.as_ref()?,
-        ))
-    }
-
-    /// Returns the revoked holder commitment at `index` (oldest first) and its
-    /// counterparty signatures, or `None` if fewer are retained.
-    #[must_use]
-    pub fn revoked_holder_commitment(
-        &self,
-        index: usize,
-    ) -> Option<(&CommitmentState, &HolderCommitmentSig)> {
-        let snapshot = self.revoked_holder_commitments.get(index)?;
-        Some((&snapshot.state, &snapshot.sig))
-    }
-
-    /// Returns the number of retained revoked holder commitments.
-    #[must_use]
-    pub fn revoked_holder_commitment_count(&self) -> usize {
-        self.revoked_holder_commitments.len()
-    }
-
-    /// Returns the most recently revoked holder commitment and its counterparty
-    /// signatures — the last completed commitment dance — or `None` if none are
-    /// retained.
-    #[must_use]
-    pub fn last_revoked_holder_commitment(
-        &self,
-    ) -> Option<(&CommitmentState, &HolderCommitmentSig)> {
-        self.revoked_holder_commitments
-            .last()
-            .map(|snapshot| (&snapshot.state, &snapshot.sig))
-    }
-
-    /// Returns the state of the holder's commitment.
-    #[must_use]
-    pub fn holder_commitment_state(&self) -> &CommitmentState {
-        self.commitments.state(self.holder.side)
-    }
-
-    /// Returns the state of the counterparty's commitment.
-    #[must_use]
-    pub fn counterparty_commitment_state(&self) -> &CommitmentState {
-        self.commitments.state(self.holder.counterparty_side())
-    }
-
-    /// Returns the holder's next per-commitment point.
-    #[must_use]
-    pub fn next_holder_per_commitment_point(&self) -> &Option<PublicKey> {
-        match self.holder.side {
-            Side::Opener => &self.opener_next_per_commitment_point,
-            Side::Acceptor => &self.acceptor_next_per_commitment_point,
-        }
-    }
-
-    /// Returns a mutable reference to the holder's next per-commitment point.
-    pub fn next_holder_per_commitment_point_mut(&mut self) -> &mut Option<PublicKey> {
-        match self.holder.side {
-            Side::Opener => &mut self.opener_next_per_commitment_point,
-            Side::Acceptor => &mut self.acceptor_next_per_commitment_point,
-        }
-    }
-
-    /// Returns the counterparty's next per-commitment point.
-    #[must_use]
-    pub fn next_counterparty_per_commitment_point(&self) -> &Option<PublicKey> {
-        match self.holder.counterparty_side() {
-            Side::Opener => &self.opener_next_per_commitment_point,
-            Side::Acceptor => &self.acceptor_next_per_commitment_point,
-        }
-    }
-
-    /// Returns a mutable reference to the counterparty's next per-commitment
-    /// point.
-    pub fn next_counterparty_per_commitment_point_mut(&mut self) -> &mut Option<PublicKey> {
-        match self.holder.counterparty_side() {
-            Side::Opener => &mut self.opener_next_per_commitment_point,
-            Side::Acceptor => &mut self.acceptor_next_per_commitment_point,
-        }
-    }
-
-    /// Returns the HTLC update queue of the holder's commitment.
-    #[must_use]
-    pub fn holder_htlc_updates(&self) -> &HtlcUpdateQueue {
-        self.htlc_updates.queue(self.holder.side)
-    }
-
-    /// Returns the HTLC update queue of the counterparty's commitment.
-    #[must_use]
-    pub fn counterparty_htlc_updates(&self) -> &HtlcUpdateQueue {
-        self.htlc_updates.queue(self.holder.counterparty_side())
-    }
-
-    /// Queues `update` on the commitment of the side receiving it, to be
-    /// applied when that commitment is next signed.
-    pub fn queue_htlc_update(&mut self, update: PendingHtlcUpdate) {
-        self.htlc_updates
-            .queue_mut(update.sender().other())
-            .pending
-            .push(update);
-    }
-
-    /// Applies the pending HTLC updates to `side`'s commitment, on
-    /// `commitment_signed` for it. Updates proposed by the other side then
-    /// wait for `side`'s `revoke_and_ack`, while `side`'s own updates are now
-    /// on both commitments.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CommitmentError`] if an update cannot be applied to the
-    /// commitment.
-    pub fn apply_pending_htlc_updates(&mut self, side: Side) -> Result<(), CommitmentError> {
-        for update in std::mem::take(&mut self.htlc_updates.queue_mut(side).pending) {
-            match update {
-                PendingHtlcUpdate::Add(htlc) => self.commitments.add_htlc(side, htlc)?,
-                PendingHtlcUpdate::Fulfill { id, offerer } => {
-                    self.commitments.fulfill_htlc(side, id, offerer)?;
-                }
-                PendingHtlcUpdate::Fail { id, offerer } => {
-                    self.commitments.fail_htlc(side, id, offerer)?;
-                }
-                PendingHtlcUpdate::Fee { feerate_per_kw } => {
-                    self.commitments.update_fee(side, feerate_per_kw);
-                }
-            }
-            if update.sender() != side {
-                self.htlc_updates
-                    .queue_mut(side)
-                    .awaiting_revoke
-                    .push(update);
-            }
-        }
-        Ok(())
-    }
-
-    /// Moves the HTLC updates awaiting `side`'s `revoke_and_ack` to the
-    /// pending queue of the other side's commitment.
-    pub fn revoke_htlc_updates(&mut self, side: Side) {
-        let updates = std::mem::take(&mut self.htlc_updates.queue_mut(side).awaiting_revoke);
-        self.htlc_updates
-            .queue_mut(side.other())
-            .pending
-            .extend(updates);
     }
 }
 
 impl PendingHtlcUpdate {
     /// Returns the side that proposed this update.
-    fn sender(&self) -> Side {
+    pub(crate) fn sender(&self) -> Side {
         match self {
             Self::Add(htlc) => htlc.offerer,
             Self::Fulfill { offerer, .. } | Self::Fail { offerer, .. } => offerer.other(),
@@ -665,7 +374,7 @@ impl PendingHtlcUpdate {
 
 impl ChannelHtlcUpdates {
     /// Returns the update queue of `side`'s commitment.
-    fn queue(&self, side: Side) -> &HtlcUpdateQueue {
+    pub(crate) fn queue(&self, side: Side) -> &HtlcUpdateQueue {
         match side {
             Side::Opener => &self.opener,
             Side::Acceptor => &self.acceptor,
@@ -673,7 +382,7 @@ impl ChannelHtlcUpdates {
     }
 
     /// Returns a mutable reference to the update queue of `side`'s commitment.
-    fn queue_mut(&mut self, side: Side) -> &mut HtlcUpdateQueue {
+    pub(crate) fn queue_mut(&mut self, side: Side) -> &mut HtlcUpdateQueue {
         match side {
             Side::Opener => &mut self.opener,
             Side::Acceptor => &mut self.acceptor,
@@ -682,6 +391,54 @@ impl ChannelHtlcUpdates {
 }
 
 impl ChannelConfig {
+    /// Returns the channel `open_channel` and `accept_channel` negotiate, funded at
+    /// `funding_outpoint`, with its initial commitments.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`CommitmentError`] of [`Self::new_initial_commitments`] if
+    /// the negotiated amounts cannot form the initial commitments.
+    pub fn from_negotiation(
+        open_channel: &OpenChannel,
+        accept_channel: &AcceptChannel,
+        funding_outpoint: OutPoint,
+    ) -> Result<(Self, ChannelCommitments), CommitmentError> {
+        let config = Self {
+            funding_outpoint,
+            funding_satoshis: open_channel.funding_satoshis,
+            channel_type: Features::from(
+                open_channel.tlvs.channel_type.clone().unwrap_or_default(),
+            ),
+            opener: ChannelPartyConfig {
+                funding_pubkey: open_channel.funding_pubkey,
+                payment_basepoint: open_channel.payment_basepoint,
+                revocation_basepoint: open_channel.revocation_basepoint,
+                delayed_payment_basepoint: open_channel.delayed_payment_basepoint,
+                htlc_basepoint: open_channel.htlc_basepoint,
+                dust_limit_satoshis: open_channel.dust_limit_satoshis,
+                to_self_delay: open_channel.to_self_delay,
+            },
+            acceptor: ChannelPartyConfig {
+                funding_pubkey: accept_channel.funding_pubkey,
+                payment_basepoint: accept_channel.payment_basepoint,
+                revocation_basepoint: accept_channel.revocation_basepoint,
+                delayed_payment_basepoint: accept_channel.delayed_payment_basepoint,
+                htlc_basepoint: accept_channel.htlc_basepoint,
+                dust_limit_satoshis: accept_channel.dust_limit_satoshis,
+                to_self_delay: accept_channel.to_self_delay,
+            },
+            minimum_depth: accept_channel.minimum_depth,
+        };
+        let commitments = config.new_initial_commitments(
+            open_channel.push_msat,
+            open_channel.feerate_per_kw,
+            open_channel.first_per_commitment_point,
+            accept_channel.first_per_commitment_point,
+        )?;
+
+        Ok((config, commitments))
+    }
+
     /// Returns the config for the given channel side.
     fn party(&self, side: Side) -> &ChannelPartyConfig {
         match side {
@@ -728,8 +485,8 @@ impl ChannelConfig {
         };
 
         Ok(ChannelCommitments {
-            opener_state: new_state(Side::Opener, opener_per_commitment_point),
-            acceptor_state: new_state(Side::Acceptor, acceptor_per_commitment_point),
+            opener: new_state(Side::Opener, opener_per_commitment_point),
+            acceptor: new_state(Side::Acceptor, acceptor_per_commitment_point),
         })
     }
 
@@ -1595,18 +1352,19 @@ impl ChannelConfig {
 
 impl ChannelCommitments {
     /// Returns the state of the given side's commitment.
-    fn state(&self, side: Side) -> &CommitmentState {
+    #[must_use]
+    pub fn state(&self, side: Side) -> &CommitmentState {
         match side {
-            Side::Opener => &self.opener_state,
-            Side::Acceptor => &self.acceptor_state,
+            Side::Opener => &self.opener,
+            Side::Acceptor => &self.acceptor,
         }
     }
 
     /// Returns a mutable reference to the state of the given side's commitment.
     fn state_mut(&mut self, side: Side) -> &mut CommitmentState {
         match side {
-            Side::Opener => &mut self.opener_state,
-            Side::Acceptor => &mut self.acceptor_state,
+            Side::Opener => &mut self.opener,
+            Side::Acceptor => &mut self.acceptor,
         }
     }
 

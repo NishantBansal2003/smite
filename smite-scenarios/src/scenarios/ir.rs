@@ -100,10 +100,9 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
                 log::debug!("[{:?}] insufficient funds: {e}", start.elapsed());
             }
             Err(ExecuteError::Commitment(e)) => {
-                // Either the mutator generated a funding amount/push_msat
-                // combination that can't form a valid initial commitment
-                // transaction, or an HTLC update could not be applied to one.
-                // Neither is a bug in the target.
+                // An HTLC update could not be applied to a commitment, e.g. the
+                // mutator offered more than the offerer's balance. Not a bug in
+                // the target.
                 log::debug!("[{:?}] invalid commitment: {e}", start.elapsed());
             }
             Err(ExecuteError::Violation(v)) => {

@@ -53,6 +53,18 @@ impl Connection for MockConnection {
 
 // Mocking BitcoinCli via MockBitcoinCli
 
+/// The block position [`MockBitcoinCli`] reports for the first transaction
+/// broadcast and confirmed. Each later broadcast gets the next `tx_index`.
+/// Distinctive, so tests can verify the executor combined it with the funding
+/// transaction's vout.
+const MOCK_BLOCK_HEIGHT: u32 = 800_042;
+const MOCK_TX_INDEX: u32 = 7;
+
+/// The real `short_channel_id` of the funding flow's first broadcast and
+/// confirmed channel: the mock's block position and the funding output's vout
+/// 0.
+pub const FUNDING_SCID: ShortChannelId = ShortChannelId::new(MOCK_BLOCK_HEIGHT, MOCK_TX_INDEX, 0);
+
 #[derive(Default)]
 pub struct MockBitcoinCli {
     pub mine_blocks_calls: Vec<u8>,
@@ -111,11 +123,18 @@ impl BitcoinRpc for MockBitcoinCli {
 
     fn get_transaction_block_position(&mut self, txid: Txid) -> Option<TxBlockPosition> {
         self.block_position_lookups.push(txid);
-        // Distinctive coordinates so tests can verify the executor
-        // combined them with the funding transaction's vout.
-        (self.confirmations > 0).then_some(TxBlockPosition {
-            block_height: 800_042,
-            tx_index: 7,
+        if self.confirmations == 0 {
+            return None;
+        }
+        // Each broadcast transaction gets its own index, so no two channels
+        // share a real SCID.
+        let index = self
+            .broadcast_calls
+            .iter()
+            .position(|tx| tx.compute_txid() == txid)?;
+        Some(TxBlockPosition {
+            block_height: MOCK_BLOCK_HEIGHT,
+            tx_index: MOCK_TX_INDEX + u32::try_from(index).expect("broadcast count fits in u32"),
         })
     }
 }
@@ -161,17 +180,6 @@ impl Fixture {
     /// Funds the wallet with `utxos` instead of the default [`sample_utxo`].
     pub fn with_utxos(mut self, utxos: Vec<Utxo>) -> Self {
         self.executor.bitcoin_cli.utxos = utxos;
-        self
-    }
-
-    /// Records `pending` as the negotiation for its `temporary_channel_id`.
-    pub fn with_negotiation(mut self, pending: PendingChannel) -> Self {
-        let temporary_channel_id = pending.open_channel.temporary_channel_id;
-        self.executor
-            .negotiations
-            .entry(temporary_channel_id)
-            .or_default()
-            .live = Some(pending);
         self
     }
 
@@ -260,6 +268,12 @@ impl Fixture {
 
 // -- Helpers --
 
+/// The `temporary_channel_id` of the sample negotiation.
+pub const TEMPORARY_CHANNEL_ID: TemporaryChannelId = TemporaryChannelId::new([0xbb; 32]);
+
+/// The `temporary_channel_id` of a second negotiation, for tests that run two.
+pub const SECOND_TEMPORARY_CHANNEL_ID: TemporaryChannelId = TemporaryChannelId::new([0xcc; 32]);
+
 pub fn sample_pubkey(byte: u8) -> PublicKey {
     let secp = Secp256k1::new();
     let mut key_bytes = [0u8; 32];
@@ -306,7 +320,7 @@ fn sample_change_spk() -> ScriptBuf {
 
 pub fn sample_accept_channel() -> AcceptChannel {
     AcceptChannel {
-        temporary_channel_id: TemporaryChannelId::new([0xbb; 32]),
+        temporary_channel_id: TEMPORARY_CHANNEL_ID,
         dust_limit_satoshis: 546,
         max_htlc_value_in_flight_msat: 100_000_000,
         channel_reserve_satoshis: 10_000,
@@ -372,7 +386,7 @@ impl SampleOpenChannel {
         Self {
             message: OpenChannel {
                 chain_hash: sample_context().chain_hash,
-                temporary_channel_id: TemporaryChannelId::new([0xbb; 32]),
+                temporary_channel_id: TEMPORARY_CHANNEL_ID,
                 funding_satoshis: 100_000,
                 push_msat: 0,
                 dust_limit_satoshis: 546,
@@ -449,18 +463,39 @@ pub fn funding_channel_id() -> ChannelId {
     ChannelId::v1_from_funding_outpoint(funding_outpoint())
 }
 
-/// The acceptor's `funding_signed` for `channel_id`.
-///
-/// The signature was computed by LDK over this fixture's commitment, so the
-/// executor accepting it shows both implementations built the same commitment
-/// transaction.
-pub fn funding_signed_reply(channel_id: ChannelId) -> Message {
-    Message::FundingSigned(FundingSigned {
-        channel_id,
-        signature: "304402203dbf3dbf337b042a72576488c1fb019086089d8d790a47f652346cff2511b6e70220395fdf700cb82b0abfcfe8e0b7c822181f2ee72409c82c3ff8e04e36593662c7"
-            .parse()
-            .expect("valid DER signature"),
-    })
+/// The acceptor's `funding_signed` for the channel `open_channel` and
+/// `accept_channel` negotiate at `funding_outpoint`, signed with
+/// [`acceptor_funding_sk`].
+pub fn funding_signed_for(
+    open_channel: &OpenChannel,
+    accept_channel: &AcceptChannel,
+    funding_outpoint: OutPoint,
+) -> FundingSigned {
+    let (config, commitments) =
+        ChannelConfig::from_negotiation(open_channel, accept_channel, funding_outpoint)
+            .expect("valid initial commitments");
+
+    let acceptor = HolderIdentity {
+        side: Side::Acceptor,
+        funding_privkey: acceptor_funding_sk(),
+        htlc_basepoint_privkey: acceptor_funding_sk(),
+    };
+
+    FundingSigned {
+        channel_id: ChannelId::v1_from_funding_outpoint(funding_outpoint),
+        signature: config
+            .sign_counterparty_commitment(&commitments, &acceptor)
+            .0,
+    }
+}
+
+/// The acceptor's `funding_signed` for the funding flow's channel.
+pub fn funding_signed_reply() -> Message {
+    Message::FundingSigned(funding_signed_for(
+        &funded_open_channel().message,
+        &funded_accept_channel(),
+        funding_outpoint(),
+    ))
 }
 
 /// The target's `channel_ready` for the funding flow's channel.
@@ -472,12 +507,12 @@ pub fn channel_ready_reply(second_per_commitment_point: PublicKey) -> Message {
     })
 }
 
-/// A fixture with the funding negotiation seeded and the target's
-/// `funding_signed` queued, as the funding-flow instructions expect.
+/// A fixture with the target's `accept_channel` and `funding_signed` for the
+/// funding flow queued.
 pub fn recv_funding_signed_fixture() -> Fixture {
     Fixture::new()
-        .with_negotiation(sample_funding_negotiation())
-        .queue(&funding_signed_reply(funding_channel_id()))
+        .queue(&Message::AcceptChannel(funded_accept_channel()))
+        .queue(&funding_signed_reply())
 }
 
 /// A [`recv_funding_signed_fixture`] with the target's `channel_ready` queued
@@ -489,51 +524,102 @@ pub fn recv_channel_ready_fixture() -> (Fixture, PublicKey) {
     (fx, target_pcp)
 }
 
-#[allow(clippy::similar_names)]
-pub fn sample_funding_negotiation() -> PendingChannel {
-    let secp = Secp256k1::new();
-    let opener_pk = PublicKey::from_secret_key(&secp, &opener_funding_sk());
-    let acceptor_pk = PublicKey::from_secret_key(&secp, &acceptor_funding_sk());
+/// The `open_channel` of the funding flow, with all six pubkeys derived from
+/// [`opener_funding_sk`].
+pub fn funded_open_channel() -> SampleOpenChannel {
+    let mut oc = SampleOpenChannel::new(PointSource::Secret(opener_funding_sk().secret_bytes()));
+    oc.message.funding_satoshis = 10_000_000;
+    oc.message.push_msat = 3_000_000_000;
+    oc.message.feerate_per_kw = 15_000;
+    oc.message.tlvs.channel_type = Some(ChannelTypeVariant::StaticRemoteKey.encode());
 
-    PendingChannel {
-        open_channel: OpenChannel {
-            chain_hash: REGTEST_CHAIN_HASH,
-            temporary_channel_id: TemporaryChannelId::new([0xbb; 32]),
-            funding_satoshis: 10_000_000,
-            push_msat: 3_000_000_000,
-            dust_limit_satoshis: 546,
-            max_htlc_value_in_flight_msat: 100_000_000,
-            channel_reserve_satoshis: 10_000,
-            htlc_minimum_msat: 1_000,
-            feerate_per_kw: 15_000,
-            to_self_delay: 144,
-            max_accepted_htlcs: 483,
-            funding_pubkey: opener_pk,
-            revocation_basepoint: opener_pk,
-            payment_basepoint: opener_pk,
-            delayed_payment_basepoint: opener_pk,
-            htlc_basepoint: opener_pk,
-            first_per_commitment_point: opener_pk,
-            channel_flags: 1,
-            tlvs: OpenChannelTlvs::default(),
+    oc
+}
+
+/// The target's `accept_channel` for [`funded_open_channel`], with all five
+/// static pubkeys derived from [`acceptor_funding_sk`].
+pub fn funded_accept_channel() -> AcceptChannel {
+    let acceptor_pk = PublicKey::from_secret_key(&Secp256k1::new(), &acceptor_funding_sk());
+
+    AcceptChannel {
+        temporary_channel_id: TEMPORARY_CHANNEL_ID,
+        dust_limit_satoshis: 546,
+        max_htlc_value_in_flight_msat: 100_000_000,
+        channel_reserve_satoshis: 10_000,
+        htlc_minimum_msat: 1_000,
+        minimum_depth: 6,
+        to_self_delay: 144,
+        max_accepted_htlcs: 483,
+        funding_pubkey: acceptor_pk,
+        revocation_basepoint: acceptor_pk,
+        payment_basepoint: acceptor_pk,
+        delayed_payment_basepoint: acceptor_pk,
+        htlc_basepoint: acceptor_pk,
+        // Distinct from the static pubkeys and every other sample pubkey the
+        // tests use, as required by `AcceptChannelOracle`.
+        first_per_commitment_point: sample_pubkey(10),
+        tlvs: AcceptChannelTlvs {
+            upfront_shutdown_script: None,
+            channel_type: Some(ChannelTypeVariant::StaticRemoteKey.encode()),
         },
-        accept_channel: Some(AcceptChannel {
-            temporary_channel_id: TemporaryChannelId::new([0xbb; 32]),
-            dust_limit_satoshis: 546,
-            max_htlc_value_in_flight_msat: 100_000_000,
-            channel_reserve_satoshis: 10_000,
-            htlc_minimum_msat: 1_000,
-            minimum_depth: 6,
-            to_self_delay: 144,
-            max_accepted_htlcs: 483,
-            funding_pubkey: acceptor_pk,
-            revocation_basepoint: acceptor_pk,
-            payment_basepoint: acceptor_pk,
-            delayed_payment_basepoint: acceptor_pk,
-            htlc_basepoint: acceptor_pk,
-            first_per_commitment_point: acceptor_pk,
-            tlvs: AcceptChannelTlvs::default(),
-        }),
-        funding_built: false,
     }
+}
+
+/// A [`funded_open_channel`] with a different `temporary_channel_id`, so that
+/// it negotiates a second channel.
+pub fn second_funded_open_channel() -> SampleOpenChannel {
+    let mut oc = funded_open_channel();
+    oc.message.temporary_channel_id = SECOND_TEMPORARY_CHANNEL_ID;
+    oc
+}
+
+/// The target's `accept_channel` for [`second_funded_open_channel`].
+pub fn second_funded_accept_channel() -> AcceptChannel {
+    AcceptChannel {
+        temporary_channel_id: SECOND_TEMPORARY_CHANNEL_ID,
+        // `AcceptChannelOracle` rejects a per-commitment point reused from
+        // another channel.
+        first_per_commitment_point: sample_pubkey(12),
+        ..funded_accept_channel()
+    }
+}
+
+/// The outpoint of the second channel's funding transaction, funded from the
+/// second UTXO of [`recv_two_funding_signed_fixture`].
+pub fn second_funding_outpoint() -> OutPoint {
+    OutPoint {
+        txid: "4babf25e65e63224c937fb3b8a31a813d91936bf5c3c5cd7fd1e83986ddc90ee"
+            .parse()
+            .expect("valid txid"),
+        vout: 0,
+    }
+}
+
+/// The channel id the second channel's funding transaction produces.
+pub fn second_funding_channel_id() -> ChannelId {
+    ChannelId::v1_from_funding_outpoint(second_funding_outpoint())
+}
+
+/// The acceptor's `funding_signed` for [`second_funded_open_channel`].
+pub fn second_funding_signed_reply() -> Message {
+    Message::FundingSigned(funding_signed_for(
+        &second_funded_open_channel().message,
+        &second_funded_accept_channel(),
+        second_funding_outpoint(),
+    ))
+}
+
+/// A fixture with the target's `accept_channel` and `funding_signed` for both
+/// [`funded_open_channel`] and [`second_funded_open_channel`] queued, and a
+/// UTXO to fund each.
+pub fn recv_two_funding_signed_fixture() -> Fixture {
+    let mut second_utxo = sample_utxo();
+    second_utxo.outpoint.vout = 1;
+
+    Fixture::new()
+        .with_utxos(vec![sample_utxo(), second_utxo])
+        .queue(&Message::AcceptChannel(funded_accept_channel()))
+        .queue(&Message::AcceptChannel(second_funded_accept_channel()))
+        .queue(&funding_signed_reply())
+        .queue(&second_funding_signed_reply())
 }

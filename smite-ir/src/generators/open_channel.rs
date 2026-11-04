@@ -122,7 +122,7 @@ pub struct OpenChannelVars {
 }
 
 /// Appends the instructions that generate bounded channel parameters, then
-/// build and send `open_channel` using `funding_pubkey`.
+/// build and send `open_channel` using `funding_pubkey` and `htlc_basepoint`.
 pub fn append_open_channel(
     builder: &mut ProgramBuilder,
     rng: &mut impl Rng,

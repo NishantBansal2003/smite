@@ -206,6 +206,8 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) -> bool {
         | Operation::DerivePaymentHash
         | Operation::DerivePerCommitmentSecret
         | Operation::CreateFundingTransaction
+        | Operation::DeriveTemporaryChannelIdV2
+        | Operation::DeriveChannelIdV2
         | Operation::LoadTargetPubkeyFromContext
         | Operation::LoadOurPubkeyFromContext
         | Operation::LoadChainHashFromContext

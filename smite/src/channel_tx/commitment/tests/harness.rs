@@ -179,8 +179,8 @@ impl TestVectorFile {
         };
 
         let mut commitments = ChannelCommitments {
-            opener_state: new_state(Side::Opener, self.opener.per_commitment_point),
-            acceptor_state: new_state(Side::Acceptor, self.acceptor.per_commitment_point),
+            opener: new_state(Side::Opener, self.opener.per_commitment_point),
+            acceptor: new_state(Side::Acceptor, self.acceptor.per_commitment_point),
         };
 
         // Build both commitment states identically, as in the BOLT test

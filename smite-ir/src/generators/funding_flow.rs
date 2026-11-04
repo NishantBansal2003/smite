@@ -81,7 +81,8 @@ pub fn append_funding_flow(builder: &mut ProgramBuilder, rng: &mut impl Rng) -> 
     let funding_privkey = builder.generate_fresh(VariableType::PrivateKey, rng);
     let funding_pubkey = builder.append(Operation::DerivePoint, &[funding_privkey]);
 
-    // Generate a fresh HTLC basepoint key pair for the commitment transaction.
+    // The HTLC basepoint key pair is generated fresh so later HTLC
+    // transactions can be signed with the key `open_channel` commits to.
     let htlc_basepoint_privkey = builder.generate_fresh(VariableType::PrivateKey, rng);
     let htlc_basepoint = builder.append(Operation::DerivePoint, &[htlc_basepoint_privkey]);
 

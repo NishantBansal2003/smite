@@ -444,15 +444,15 @@ pub enum Message {
     ChannelUpdate(ChannelUpdate),
     /// `announcement_signatures` message (type 259).
     AnnouncementSignatures(AnnouncementSignatures),
-    /// Gossip timestamp filter message (type 265).
-    /// `query_short_channel_ids` (type 261).
+    /// `query_short_channel_ids` message (type 261).
     QueryShortChannelIds(QueryShortChannelIds),
-    /// `reply_short_channel_ids_end` (type 262).
+    /// `reply_short_channel_ids_end` message (type 262).
     ReplyShortChannelIdsEnd(ReplyShortChannelIdsEnd),
-    /// `query_channel_range` (type 263).
+    /// `query_channel_range` message (type 263).
     QueryChannelRange(QueryChannelRange),
-    /// `reply_channel_range` (type 264).
+    /// `reply_channel_range` message (type 264).
     ReplyChannelRange(ReplyChannelRange),
+    /// Gossip timestamp filter message (type 265).
     GossipTimestampFilter(GossipTimestampFilter),
     /// Unknown message type.
     ///
@@ -1508,6 +1508,38 @@ mod tests {
         assert_eq!(decoded, Message::AnnouncementSignatures(ann_sigs));
     }
 
+    /// Valid `QueryShortChannelIds` message for testing.
+    fn sample_query_short_channel_ids() -> QueryShortChannelIds {
+        QueryShortChannelIds {
+            chain_hash: [0xaa; 32],
+            short_channel_ids: EncodedShortIds::uncompressed(vec![ShortChannelId::from_u64(
+                0x0008_3b04_0003_4d00,
+            )]),
+            tlvs: QueryShortChannelIdsTlvs {
+                query_flags: Some(vec![0x00, 0x1f]),
+            },
+        }
+    }
+
+    #[test]
+    fn message_query_short_channel_ids_roundtrip() {
+        let query = sample_query_short_channel_ids();
+        let encoded = Message::QueryShortChannelIds(query.clone()).encode();
+        let decoded = Message::decode(&encoded).unwrap();
+        assert_eq!(decoded, Message::QueryShortChannelIds(query));
+    }
+
+    #[test]
+    fn message_reply_short_channel_ids_end_roundtrip() {
+        let reply = ReplyShortChannelIdsEnd {
+            chain_hash: [0xaa; 32],
+            full_information: 0x01,
+        };
+        let encoded = Message::ReplyShortChannelIdsEnd(reply.clone()).encode();
+        let decoded = Message::decode(&encoded).unwrap();
+        assert_eq!(decoded, Message::ReplyShortChannelIdsEnd(reply));
+    }
+
     #[test]
     fn message_gossip_timestamp_filter_roundtrip() {
         let chain_hash = [0x6f; 32];
@@ -1734,6 +1766,19 @@ mod tests {
                 Message::AnnouncementSignatures(sample_announcement_signatures()),
                 "announcement_signatures",
                 MessageType::ANNOUNCEMENT_SIGNATURES,
+            ),
+            (
+                Message::QueryShortChannelIds(sample_query_short_channel_ids()),
+                "query_short_channel_ids",
+                MessageType::QUERY_SHORT_CHANNEL_IDS,
+            ),
+            (
+                Message::ReplyShortChannelIdsEnd(ReplyShortChannelIdsEnd {
+                    chain_hash: [0xaa; 32],
+                    full_information: 0x01,
+                }),
+                "reply_short_channel_ids_end",
+                MessageType::REPLY_SHORT_CHANNEL_IDS_END,
             ),
             (
                 Message::GossipTimestampFilter(GossipTimestampFilter::no_gossip([0u8; 32])),

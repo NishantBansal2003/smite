@@ -20,9 +20,9 @@ impl Generator for FundingCreatedGenerator {
     fn generate(&self, builder: &mut ProgramBuilder, rng: &mut impl Rng) {
         // Funding and commitment transaction keys and parameters.
         let opener_funding_privkey = builder.pick_variable(VariableType::PrivateKey, rng);
-        let opener_htlc_basepoint_privkey = builder.pick_variable(VariableType::PrivateKey, rng);
         let opener_funding_pubkey =
             builder.append(Operation::DerivePoint, &[opener_funding_privkey]);
+        let opener_htlc_basepoint_privkey = builder.pick_variable(VariableType::PrivateKey, rng);
         let acceptor_funding_pubkey = builder.pick_variable(VariableType::Point, rng);
         let funding_satoshis = builder.pick_variable(VariableType::Amount, rng);
         let feerate_per_kw = builder.pick_variable(VariableType::FeeratePerKw, rng);

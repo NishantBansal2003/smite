@@ -235,7 +235,7 @@ fn opener_balance_after_commitment_cost_total_sat_with_htlc_checks() {
 
         // Since both sides are built identically, we can use either side's state
         // to verify the opener's balance after deducting the commitment cost.
-        commitments.opener_state
+        commitments.opener
     };
     // Returns opener balance after deducting the commitment cost.
     let opener_balance = |config: &ChannelConfig, state: &CommitmentState, local_side: Side| {

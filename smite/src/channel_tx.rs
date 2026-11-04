@@ -8,8 +8,8 @@ mod funding;
 
 pub use commitment::{
     BroadcastCommitment, ChannelCommitments, ChannelConfig, ChannelHtlcUpdates, ChannelPartyConfig,
-    ChannelState, ClosingSignatures, CommitmentCost, CommitmentError, CommitmentHtlcOutput,
-    CommitmentState, HolderCommitmentSig, HolderIdentity, Htlc, HtlcUpdateQueue, PendingHtlcUpdate,
-    Side, SignedHolderCommitment, per_commitment_secret,
+    ClosingSignatures, CommitmentCost, CommitmentError, CommitmentHtlcOutput, CommitmentState,
+    HolderCommitmentSig, HolderIdentity, Htlc, HtlcUpdateQueue, PendingHtlcUpdate, Side,
+    SignedHolderCommitment, per_commitment_secret,
 };
 pub use funding::{FundingTransaction, InsufficientFunds, build_funding_transaction};

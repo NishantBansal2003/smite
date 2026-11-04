@@ -777,6 +777,26 @@ fn lookup_short_channel_id_operation() {
     assert_eq!(op.to_string(), "LookupShortChannelId");
 }
 
+#[test]
+fn derive_v2_channel_id_operations() {
+    let op = Operation::DeriveTemporaryChannelIdV2;
+    assert_eq!(op.input_types(), vec![VariableType::Point]);
+    assert_eq!(op.output_type(), Some(VariableType::ChannelId));
+    assert!(!op.is_param_mutable());
+    assert!(op.is_pure());
+    assert_eq!(op.to_string(), "DeriveTemporaryChannelIdV2");
+
+    let op = Operation::DeriveChannelIdV2;
+    assert_eq!(
+        op.input_types(),
+        vec![VariableType::Point, VariableType::Point],
+    );
+    assert_eq!(op.output_type(), Some(VariableType::ChannelId));
+    assert!(!op.is_param_mutable());
+    assert!(op.is_pure());
+    assert_eq!(op.to_string(), "DeriveChannelIdV2");
+}
+
 fn create_and_broadcast_tx_instructions() -> Vec<Instruction> {
     vec![
         Instruction {
@@ -980,6 +1000,50 @@ fn any_generator_all_is_complete() {
         }
     };
     assert_eq!(AnyGenerator::ALL.len(), entry_count(AnyGenerator::ALL[0]));
+}
+
+// Weighted selection must cover every generator with non-zero weight and
+// skew towards heavier ones in proportion to their weight.
+#[test]
+fn any_generator_choose_respects_weights() {
+    let mut rng = SmallRng::seed_from_u64(7);
+    let mut counts = vec![0u32; AnyGenerator::ALL.len()];
+    let rounds = 20_000;
+    for _ in 0..rounds {
+        let picked = AnyGenerator::choose(&mut rng);
+        let idx = AnyGenerator::ALL
+            .iter()
+            .position(|g| std::mem::discriminant(g) == std::mem::discriminant(&picked))
+            .expect("chosen generator is in ALL");
+        counts[idx] += 1;
+    }
+
+    let total: u32 = AnyGenerator::ALL.iter().map(AnyGenerator::weight).sum();
+    for (idx, (generator, &count)) in AnyGenerator::ALL.iter().zip(&counts).enumerate() {
+        // A variant listed more than once in `ALL` (e.g. `CommitmentDance`
+        // with and without `route_to_self`) is counted at its first entry,
+        // so it is expected at its entries' combined weight.
+        let same_variant =
+            |g: &&AnyGenerator| std::mem::discriminant(*g) == std::mem::discriminant(generator);
+        if AnyGenerator::ALL.iter().position(|g| same_variant(&g)) != Some(idx) {
+            continue;
+        }
+        let weight: u32 = AnyGenerator::ALL
+            .iter()
+            .filter(same_variant)
+            .map(AnyGenerator::weight)
+            .sum();
+        if weight == 0 {
+            assert_eq!(count, 0, "zero-weight generator must never be picked");
+            continue;
+        }
+        let expected = f64::from(rounds) * f64::from(weight) / f64::from(total);
+        let ratio = f64::from(count) / expected;
+        assert!(
+            (0.85..=1.15).contains(&ratio),
+            "generator picked {count} times, expected ~{expected:.0} (ratio {ratio:.2})"
+        );
+    }
 }
 
 // -- ShutdownScriptVariant tests --

@@ -20,15 +20,16 @@ use smite::bolt::{
     UpdateFailHtlc, UpdateFailHtlcTlvs, UpdateFailMalformedHtlc, UpdateFee, UpdateFulfillHtlc,
     UpdateFulfillHtlcTlvs, Warning, WireFormat,
 };
+use smite::channel_state::ChannelState;
 use smite::channel_tx::{
-    ChannelConfig, ChannelPartyConfig, ChannelState, FundingTransaction, HolderCommitmentSig,
-    HolderIdentity, Htlc, PendingHtlcUpdate, Side, build_funding_transaction,
-    per_commitment_secret,
+    ChannelConfig, FundingTransaction, HolderCommitmentSig, HolderIdentity, Htlc,
+    PendingHtlcUpdate, Side, build_funding_transaction, per_commitment_secret,
 };
 use smite::noise::{ConnectionError, NoiseConnection};
 use smite::onion::{HopPayload, OnionBuilder};
 use smite::oracles::{
-    AcceptChannelContext, AcceptChannelOracle, FundingSignedContext, FundingSignedOracle, Oracle,
+    AcceptChannelContext, AcceptChannelOracle, ChannelReadyContext, ChannelReadyOracle,
+    FundingSignedContext, FundingSignedOracle, Oracle,
 };
 use smite::pending_channel::{KeyOrigin, PendingChannel};
 use smite::violation::Violation;
@@ -266,8 +267,7 @@ pub enum ExecuteError {
     #[error("funding: {0}")]
     InsufficientFunds(#[from] smite::channel_tx::InsufficientFunds),
 
-    /// Failed to construct the initial commitment state, or to apply a queued
-    /// HTLC update to a commitment.
+    /// Failed to apply a queued HTLC update to a commitment.
     #[error("commitment: {0}")]
     Commitment(#[from] smite::channel_tx::CommitmentError),
 
@@ -335,6 +335,10 @@ pub struct Executor<C, B, R> {
     /// We may send the same pubkey more than once, keeping its first origin.
     /// The target must not send a pubkey whose private key is or will be known.
     revealed_pubkeys: HashMap<PublicKey, KeyOrigin>,
+    /// Every `short_channel_id` revealed on the wire, both advertised aliases
+    /// and derived real ones, mapped to the channel that owns it. The target
+    /// must not reuse one across channels.
+    revealed_scids: HashMap<ShortChannelId, ChannelId>,
     /// Negotiation state captured during program execution, keyed by
     /// `temporary_channel_id`, so the funding flow can build commitments from
     /// the parameters actually sent on the wire.
@@ -425,6 +429,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             channel_states: HashMap::new(),
             negotiations: HashMap::new(),
             revealed_pubkeys,
+            revealed_scids: HashMap::new(),
             private_mempool: Vec::new(),
             unmined_txids: HashSet::new(),
             mined_txids: HashSet::new(),
@@ -673,6 +678,21 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     Some(Variable::FundingTransaction(ft))
                 }
 
+                Operation::DeriveTemporaryChannelIdV2 => {
+                    let revocation_basepoint = resolve_pubkey(&variables, instr.inputs[0]);
+                    Some(Variable::ChannelId(
+                        ChannelId::v2_temporary_from_revocation_basepoint(&revocation_basepoint),
+                    ))
+                }
+
+                Operation::DeriveChannelIdV2 => {
+                    let ours = resolve_pubkey(&variables, instr.inputs[0]);
+                    let theirs = resolve_pubkey(&variables, instr.inputs[1]);
+                    Some(Variable::ChannelId(
+                        ChannelId::v2_from_revocation_basepoints(&ours, &theirs),
+                    ))
+                }
+
                 // -- Build operations --
                 Operation::BuildOpenChannel => {
                     let oc = build_open_channel(&variables, &instr.inputs);
@@ -756,7 +776,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.negotiations,
                         &self.mined_txids,
                         malformation.as_ref(),
-                    )?;
+                    );
                     log::debug!(
                         "[{:?}] SendFundingCreated: {} bytes",
                         start.elapsed(),
@@ -896,7 +916,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                             &mut self.channel_states,
                             &mut self.revealed_pubkeys,
                             &self.closed_channels,
-                            &mut self.gossip,
+                            &mut ImplicitRecvState {
+                                gossip: &mut self.gossip,
+                                bitcoin_cli: &mut self.bitcoin_cli,
+                                negotiated_features: &self.context.negotiated_features,
+                                revealed_scids: &mut self.revealed_scids,
+                            },
                         )?;
                         Message::CommitmentSigned(cs).encode()
                     };
@@ -917,7 +942,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
                         &self.closed_channels,
-                        &mut self.gossip,
+                        &mut ImplicitRecvState {
+                            gossip: &mut self.gossip,
+                            bitcoin_cli: &mut self.bitcoin_cli,
+                            negotiated_features: &self.context.negotiated_features,
+                            revealed_scids: &mut self.revealed_scids,
+                        },
                     )?;
                     let encoded = Message::RevokeAndAck(ra).encode();
                     log::debug!(
@@ -937,7 +967,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
                         &self.closed_channels,
-                        &mut self.gossip,
+                        &mut ImplicitRecvState {
+                            gossip: &mut self.gossip,
+                            bitcoin_cli: &mut self.bitcoin_cli,
+                            negotiated_features: &self.context.negotiated_features,
+                            revealed_scids: &mut self.revealed_scids,
+                        },
                     )?;
                     log::debug!("[{:?}] SettleChannel: settled", start.elapsed());
                     None
@@ -951,7 +986,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &self.closed_channels,
                         &mut self.negotiations,
                         &mut self.revealed_pubkeys,
-                        &mut self.gossip,
+                        &mut ImplicitRecvState {
+                            gossip: &mut self.gossip,
+                            bitcoin_cli: &mut self.bitcoin_cli,
+                            negotiated_features: &self.context.negotiated_features,
+                            revealed_scids: &mut self.revealed_scids,
+                        },
                         &self.context,
                     )?;
                     log::debug!("[{:?}] Reconnect: init exchanged", start.elapsed());
@@ -997,7 +1037,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                             &mut self.channel_states,
                             &mut self.revealed_pubkeys,
                             &self.closed_channels,
-                            &mut self.gossip,
+                            &mut ImplicitRecvState {
+                                gossip: &mut self.gossip,
+                                bitcoin_cli: &mut self.bitcoin_cli,
+                                negotiated_features: &self.context.negotiated_features,
+                                revealed_scids: &mut self.revealed_scids,
+                            },
                         )?;
                     }
                     let raw = *include_query_option && *raw_query_option;
@@ -1052,7 +1097,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                             &mut self.channel_states,
                             &mut self.revealed_pubkeys,
                             &self.closed_channels,
-                            &mut self.gossip,
+                            &mut ImplicitRecvState {
+                                gossip: &mut self.gossip,
+                                bitcoin_cli: &mut self.bitcoin_cli,
+                                negotiated_features: &self.context.negotiated_features,
+                                revealed_scids: &mut self.revealed_scids,
+                            },
                         )?;
                     }
                     let query = build_query_short_channel_ids(
@@ -1189,7 +1239,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
                         &self.closed_channels,
-                        &mut self.gossip,
+                        &mut ImplicitRecvState {
+                            gossip: &mut self.gossip,
+                            bitcoin_cli: &mut self.bitcoin_cli,
+                            negotiated_features: &self.context.negotiated_features,
+                            revealed_scids: &mut self.revealed_scids,
+                        },
                         RECV_IDLE_TIMEOUT,
                     )?;
                     log::debug!("[{:?}] RecvAcceptChannel: received", start.elapsed());
@@ -1214,7 +1269,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
                         &self.closed_channels,
-                        &mut self.gossip,
+                        &mut ImplicitRecvState {
+                            gossip: &mut self.gossip,
+                            bitcoin_cli: &mut self.bitcoin_cli,
+                            negotiated_features: &self.context.negotiated_features,
+                            revealed_scids: &mut self.revealed_scids,
+                        },
                         RECV_IDLE_TIMEOUT,
                     )?;
                     log::debug!("[{:?}] RecvFundingSigned: received", start.elapsed());
@@ -1239,7 +1299,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
                         &self.closed_channels,
-                        &mut self.gossip,
+                        &mut ImplicitRecvState {
+                            gossip: &mut self.gossip,
+                            bitcoin_cli: &mut self.bitcoin_cli,
+                            negotiated_features: &self.context.negotiated_features,
+                            revealed_scids: &mut self.revealed_scids,
+                        },
                         RECV_IDLE_TIMEOUT,
                     )?;
                     log::debug!("[{:?}] RecvShutdown: received", start.elapsed());
@@ -1266,7 +1331,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
                         &self.closed_channels,
-                        &mut self.gossip,
+                        &mut ImplicitRecvState {
+                            gossip: &mut self.gossip,
+                            bitcoin_cli: &mut self.bitcoin_cli,
+                            negotiated_features: &self.context.negotiated_features,
+                            revealed_scids: &mut self.revealed_scids,
+                        },
                         RECV_IDLE_TIMEOUT,
                     )?;
                     log::debug!(
@@ -1308,7 +1378,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.channel_states,
                         &mut self.revealed_pubkeys,
                         &mut self.closed_channels,
-                        &mut self.gossip,
+                        &mut ImplicitRecvState {
+                            gossip: &mut self.gossip,
+                            bitcoin_cli: &mut self.bitcoin_cli,
+                            negotiated_features: &self.context.negotiated_features,
+                            revealed_scids: &mut self.revealed_scids,
+                        },
                     )?;
                     log::debug!("[{:?}] RecvClosingSigned: fee agreed", start.elapsed());
                     None
@@ -1322,7 +1397,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                             &mut self.channel_states,
                             &mut self.revealed_pubkeys,
                             &self.closed_channels,
-                            &mut self.gossip,
+                            &mut ImplicitRecvState {
+                                gossip: &mut self.gossip,
+                                bitcoin_cli: &mut self.bitcoin_cli,
+                                negotiated_features: &self.context.negotiated_features,
+                                revealed_scids: &mut self.revealed_scids,
+                            },
                             RECV_CHANNEL_READY_TIMEOUT,
                         )?;
                         log::debug!("[{:?}] RecvChannelReady: received", start.elapsed());
@@ -1380,18 +1460,11 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     // message will simply fail on-chain validation, which is
                     // the intended fuzzing behaviour for a valid but
                     // unconfirmed program.
-                    let scid = match self.bitcoin_cli.get_transaction_block_position(txid) {
-                        Some(pos) => {
-                            let funding_output_index =
-                                u16::try_from(ft.vout).expect("funding output index fits in u16");
-                            ShortChannelId::new(
-                                pos.block_height,
-                                pos.tx_index,
-                                funding_output_index,
-                            )
-                        }
-                        None => ShortChannelId::new(0, 0, 0),
-                    };
+                    let scid = lookup_short_channel_id(
+                        &mut self.bitcoin_cli,
+                        OutPoint::new(txid, ft.vout),
+                    )
+                    .unwrap_or_default();
                     log::debug!(
                         "[{:?}] LookupShortChannelId: txid={} scid={}",
                         start.elapsed(),
@@ -1596,6 +1669,13 @@ fn build_open_channel(variables: &[Option<Variable>], inputs: &[usize]) -> OpenC
 /// If the negotiation for `temporary_channel_id` is incomplete, emits the
 /// unsigned message with any malformation applied and leaves `channel_states`
 /// untouched.
+///
+/// # Panics
+///
+/// Panics if the negotiated parameters cannot form the initial commitments.
+/// This should be unreachable: the commitments are only built once the
+/// negotiation has an `accept_channel`, which is only recorded after
+/// `AcceptChannelOracle` has validated the `open_channel` parameters.
 #[allow(clippy::too_many_lines)]
 fn build_funding_created(
     variables: &[Option<Variable>],
@@ -1605,7 +1685,7 @@ fn build_funding_created(
     negotiations: &mut HashMap<TemporaryChannelId, ChannelNegotiation>,
     mined_txids: &HashSet<Txid>,
     malformation: Option<&Malformation>,
-) -> Result<Vec<u8>, ExecuteError> {
+) -> Vec<u8> {
     let funding_tx = resolve_funding_transaction(variables, inputs[0]);
     let opener_funding_privkey_bytes = resolve_private_key(variables, inputs[1]);
     let opener_htlc_basepoint_privkey_bytes = resolve_private_key(variables, inputs[2]);
@@ -1640,11 +1720,11 @@ fn build_funding_created(
         .get_mut(&temporary_channel_id)
         .and_then(|negotiation| negotiation.live.as_mut())
     else {
-        return Ok(encoded);
+        return encoded;
     };
     let open_channel = &pending.open_channel;
     let Some(accept_channel) = pending.accept_channel.as_ref() else {
-        return Ok(encoded);
+        return encoded;
     };
 
     // Resolve what the target will derive from the message on the wire.
@@ -1666,39 +1746,9 @@ fn build_funding_created(
     let opener_htlc_basepoint_privkey =
         SecretKey::from_slice(&opener_htlc_basepoint_privkey_bytes).expect("valid private key");
 
-    let opener = ChannelPartyConfig {
-        funding_pubkey: open_channel.funding_pubkey,
-        payment_basepoint: open_channel.payment_basepoint,
-        revocation_basepoint: open_channel.revocation_basepoint,
-        delayed_payment_basepoint: open_channel.delayed_payment_basepoint,
-        htlc_basepoint: open_channel.htlc_basepoint,
-        dust_limit_satoshis: open_channel.dust_limit_satoshis,
-        to_self_delay: open_channel.to_self_delay,
-    };
-    let acceptor = ChannelPartyConfig {
-        funding_pubkey: accept_channel.funding_pubkey,
-        payment_basepoint: accept_channel.payment_basepoint,
-        revocation_basepoint: accept_channel.revocation_basepoint,
-        delayed_payment_basepoint: accept_channel.delayed_payment_basepoint,
-        htlc_basepoint: accept_channel.htlc_basepoint,
-        dust_limit_satoshis: accept_channel.dust_limit_satoshis,
-        to_self_delay: accept_channel.to_self_delay,
-    };
-    let config = ChannelConfig {
-        funding_outpoint: advertised_outpoint,
-        funding_satoshis: open_channel.funding_satoshis,
-        channel_type: Features::from(open_channel.tlvs.channel_type.clone().unwrap_or_default()),
-        opener,
-        acceptor,
-        minimum_depth: accept_channel.minimum_depth,
-    };
-
-    let commitments = config.new_initial_commitments(
-        open_channel.push_msat,
-        open_channel.feerate_per_kw,
-        open_channel.first_per_commitment_point,
-        accept_channel.first_per_commitment_point,
-    )?;
+    let (config, commitments) =
+        ChannelConfig::from_negotiation(open_channel, accept_channel, advertised_outpoint)
+            .expect("valid initial commitment amounts");
     let holder = HolderIdentity {
         side: Side::Opener,
         funding_privkey: opener_funding_privkey,
@@ -1788,7 +1838,7 @@ fn build_funding_created(
     // negotiation.
     pending.funding_built = true;
 
-    Ok(encoded)
+    encoded
 }
 
 /// Builds a `ChannelReady` from 3 input variables (wire order).
@@ -2085,7 +2135,7 @@ fn build_commitment_signed(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     closed_channels: &HashSet<ChannelId>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
 ) -> Result<CommitmentSigned, ExecuteError> {
     let channel_id = resolve_channel_id(variables, inputs[0]);
 
@@ -2094,7 +2144,7 @@ fn build_commitment_signed(
         channel_states,
         revealed_pubkeys,
         closed_channels,
-        gossip,
+        implicit,
         channel_id,
         RECV_IDLE_TIMEOUT,
     )?;
@@ -2179,7 +2229,7 @@ fn build_revoke_and_ack(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     closed_channels: &HashSet<ChannelId>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
 ) -> Result<RevokeAndAck, ExecuteError> {
     let channel_id = resolve_channel_id(variables, inputs[0]);
     let per_commitment_secret = resolve_private_key(variables, inputs[1]);
@@ -2190,7 +2240,7 @@ fn build_revoke_and_ack(
         channel_states,
         revealed_pubkeys,
         closed_channels,
-        gossip,
+        implicit,
         channel_id,
         RECV_IDLE_TIMEOUT,
     )?;
@@ -2325,7 +2375,7 @@ fn settle_channel(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     closed_channels: &HashSet<ChannelId>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
 ) -> Result<(), ExecuteError> {
     let channel_id = resolve_channel_id(variables, inputs[0]);
     let seed = resolve_private_key(variables, inputs[1]);
@@ -2363,7 +2413,7 @@ fn settle_channel(
                     channel_states,
                     revealed_pubkeys,
                     closed_channels,
-                    gossip,
+                    implicit,
                     channel_id,
                     SETTLE_RESOLUTION_TIMEOUT,
                 )?;
@@ -2374,7 +2424,7 @@ fn settle_channel(
                     channel_states,
                     revealed_pubkeys,
                     closed_channels,
-                    gossip,
+                    implicit,
                     channel_id,
                     SETTLE_RESOLUTION_TIMEOUT,
                 )?;
@@ -2385,7 +2435,7 @@ fn settle_channel(
                     channel_states,
                     revealed_pubkeys,
                     closed_channels,
-                    gossip,
+                    implicit,
                     SETTLE_RESOLUTION_TIMEOUT,
                 )?;
             }
@@ -2418,7 +2468,7 @@ fn reconnect(
     closed_channels: &HashSet<ChannelId>,
     negotiations: &mut HashMap<TemporaryChannelId, ChannelNegotiation>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
     context: &ProgramContext,
 ) -> Result<(), ExecuteError> {
     conn.reconnect()?;
@@ -2449,15 +2499,15 @@ fn reconnect(
     // still owed on the old one will never arrive on the new one. Waiting on
     // them would stall the next query until its read timed out. What it has
     // already told us stays known.
-    gossip.channel_range_query_end = None;
-    gossip.short_channel_ids_query_pending = false;
+    implicit.gossip.channel_range_query_end = None;
+    implicit.gossip.short_channel_ids_query_pending = false;
 
     let init: Init = recv_explicit_bolt(
         conn,
         channel_states,
         revealed_pubkeys,
         closed_channels,
-        gossip,
+        implicit,
         RECV_IDLE_TIMEOUT,
     )?;
     log::debug!(
@@ -2634,7 +2684,7 @@ fn recv_closing_signed(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     closed_channels: &mut HashSet<ChannelId>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
 ) -> Result<(), ExecuteError> {
     let channel_id = resolve_channel_id(variables, inputs[0]);
     let proposed_fee_satoshis = resolve_amount(variables, inputs[3]);
@@ -2644,7 +2694,7 @@ fn recv_closing_signed(
         channel_states,
         revealed_pubkeys,
         closed_channels,
-        gossip,
+        implicit,
         RECV_IDLE_TIMEOUT,
     )?;
     log::debug!(
@@ -2802,6 +2852,17 @@ fn build_warning(variables: &[Option<Variable>], inputs: &[usize]) -> Warning {
         channel_id: resolve_channel_id(variables, inputs[0]),
         data: resolve_bytes(variables, inputs[1]).to_vec(),
     }
+}
+
+/// Returns the short channel ID of the funding output `outpoint`, or `None` if
+/// its transaction is unknown to the node or not yet confirmed.
+fn lookup_short_channel_id(
+    bitcoin_cli: &mut impl BitcoinRpc,
+    outpoint: OutPoint,
+) -> Option<ShortChannelId> {
+    let pos = bitcoin_cli.get_transaction_block_position(outpoint.txid)?;
+    let vout = u16::try_from(outpoint.vout).expect("funding output index fits in u16");
+    Some(ShortChannelId::new(pos.block_height, pos.tx_index, vout))
 }
 
 /// Builds a signed `ChannelAnnouncement` from 7 input variables.
@@ -3004,18 +3065,6 @@ fn is_implicitly_handled(msg_type: MessageType) -> bool {
     )
 }
 
-/// Receives the next message of interest, auto-responding to pings and silently
-/// skipping unknown odd-type messages.
-///
-/// Implicitly handled messages (see [`is_implicitly_handled`]) are recorded
-/// into `channel_states` before being returned.
-///
-/// The read is bounded by `timeout`.
-///
-/// # Errors
-///
-/// Returns [`ExecuteError::PeerError`] on a received `error`, or any error from
-/// receiving, decoding, or recording the message.
 /// Returns the channel id of a commitment-dance or HTLC-update `msg` whose
 /// channel we have already closed and no longer track.
 ///
@@ -3041,6 +3090,35 @@ fn stale_closed_channel_update(
         .then_some(channel_id)
 }
 
+/// State [`recv_non_ping`] records implicitly handled messages into, or reads
+/// to judge them, beyond the channel states and revealed pubkeys every receive
+/// carries. Threaded to it by every path that receives, since such a message
+/// may arrive on any of them.
+struct ImplicitRecvState<'a, B> {
+    /// Gossip learnt from the target and gossip queries awaiting its answers.
+    gossip: &'a mut GossipState,
+    /// Interface to bitcoind, for the funding transaction's confirmations and
+    /// real `short_channel_id`.
+    bitcoin_cli: &'a mut B,
+    /// Features negotiated between the target node and Smite.
+    negotiated_features: &'a Features,
+    /// Every `short_channel_id` revealed on the wire, both advertised aliases
+    /// and derived real ones, mapped to the channel that owns it.
+    revealed_scids: &'a mut HashMap<ShortChannelId, ChannelId>,
+}
+
+/// Receives the next message of interest, auto-responding to pings and silently
+/// skipping unknown odd-type messages.
+///
+/// Implicitly handled messages (see [`is_implicitly_handled`]) are recorded
+/// into `channel_states` before being returned.
+///
+/// The read is bounded by `timeout`.
+///
+/// # Errors
+///
+/// Returns [`ExecuteError::PeerError`] on a received `error`, or any error from
+/// receiving, decoding, or recording the message.
 #[allow(clippy::similar_names)] // ping and pong are canonical names
 #[allow(clippy::too_many_lines)] // one arm per message type reads clearest inline
 fn recv_non_ping(
@@ -3048,7 +3126,7 @@ fn recv_non_ping(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     closed_channels: &HashSet<ChannelId>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
     timeout: Duration,
 ) -> Result<Message, ExecuteError> {
     let previous = conn.read_timeout()?;
@@ -3070,7 +3148,38 @@ fn recv_non_ping(
             }
             Message::ChannelReady(ref cr) => {
                 log::debug!("received channel_ready on {}", cr.channel_id);
-                record_recv_channel_ready(channel_states, revealed_pubkeys, closed_channels, cr)?;
+                let channel = channel_states.get(&cr.channel_id);
+                // A `channel_ready` for a channel we closed crossed our teardown
+                // on the wire; ignore it. One for a channel we never funded is
+                // reported by `ChannelReadyOracle`.
+                if channel.is_none() && closed_channels.contains(&cr.channel_id) {
+                    return Ok(msg);
+                }
+                // TODO: Both lookups below call `getrawtransaction`. Returning
+                // confirmations alongside the block position would save one RPC.
+                let funding_outpoint = channel
+                    .filter(|c| c.is_funding_outpoint_valid)
+                    .map(|c| c.config.funding_outpoint);
+                let funding_confirmations = funding_outpoint.map_or(0, |o| {
+                    implicit.bitcoin_cli.get_transaction_confirmations(o.txid)
+                });
+                let funding_scid =
+                    funding_outpoint.and_then(|o| lookup_short_channel_id(implicit.bitcoin_cli, o));
+                ChannelReadyOracle.evaluate(&ChannelReadyContext {
+                    channel_ready: cr,
+                    channel,
+                    negotiated_features: implicit.negotiated_features,
+                    revealed_pubkeys,
+                    funding_confirmations,
+                    revealed_scids: implicit.revealed_scids,
+                })?;
+                record_recv_channel_ready(
+                    channel_states,
+                    revealed_pubkeys,
+                    implicit.revealed_scids,
+                    funding_scid,
+                    cr,
+                );
                 return Ok(msg);
             }
             Message::UpdateAddHtlc(ref ua) => {
@@ -3141,7 +3250,7 @@ fn recv_non_ping(
             | Message::QueryShortChannelIds(_)
             | Message::AnnouncementSignatures(_)
             | Message::GossipTimestampFilter(_) => {
-                handle_recv_gossip(conn, gossip, &msg)?;
+                handle_recv_gossip(conn, implicit.gossip, &msg)?;
                 if is_implicitly_handled(msg.msg_type()) {
                     return Ok(msg);
                 }
@@ -3194,7 +3303,7 @@ fn recv_implicit_bolt<M: FromMessage>(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     closed_channels: &HashSet<ChannelId>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
     timeout: Duration,
 ) -> Result<M, ExecuteError> {
     assert!(
@@ -3208,7 +3317,7 @@ fn recv_implicit_bolt<M: FromMessage>(
             channel_states,
             revealed_pubkeys,
             closed_channels,
-            gossip,
+            implicit,
             timeout,
         )?;
         if !is_implicitly_handled(msg.msg_type()) {
@@ -3242,7 +3351,7 @@ fn recv_explicit_bolt<M: FromMessage>(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     closed_channels: &HashSet<ChannelId>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
     timeout: Duration,
 ) -> Result<M, ExecuteError> {
     assert!(
@@ -3256,7 +3365,7 @@ fn recv_explicit_bolt<M: FromMessage>(
             channel_states,
             revealed_pubkeys,
             closed_channels,
-            gossip,
+            implicit,
             timeout,
         )?;
         if !is_implicitly_handled(msg.msg_type()) {
@@ -3291,7 +3400,7 @@ fn drain_until_counterparty_per_commitment_point(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     closed_channels: &HashSet<ChannelId>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
     channel_id: ChannelId,
     timeout: Duration,
 ) -> Result<(), ExecuteError> {
@@ -3310,7 +3419,7 @@ fn drain_until_counterparty_per_commitment_point(
                 channel_states,
                 revealed_pubkeys,
                 closed_channels,
-                gossip,
+                implicit,
                 RECV_CHANNEL_READY_TIMEOUT,
             )?;
         } else {
@@ -3319,7 +3428,7 @@ fn drain_until_counterparty_per_commitment_point(
                 channel_states,
                 revealed_pubkeys,
                 closed_channels,
-                gossip,
+                implicit,
                 timeout,
             )?;
         }
@@ -3369,7 +3478,7 @@ fn drain_until_counterparty_commitment_signed(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     closed_channels: &HashSet<ChannelId>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
     channel_id: ChannelId,
     timeout: Duration,
 ) -> Result<(), ExecuteError> {
@@ -3382,7 +3491,7 @@ fn drain_until_counterparty_commitment_signed(
             channel_states,
             revealed_pubkeys,
             closed_channels,
-            gossip,
+            implicit,
             timeout,
         )?;
     }
@@ -3405,15 +3514,15 @@ fn drain_until_channel_range_answered(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     closed_channels: &HashSet<ChannelId>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
 ) -> Result<(), ExecuteError> {
-    while gossip.channel_range_query_end.is_some() {
+    while implicit.gossip.channel_range_query_end.is_some() {
         recv_implicit_bolt::<ReplyChannelRange>(
             conn,
             channel_states,
             revealed_pubkeys,
             closed_channels,
-            gossip,
+            implicit,
             RECV_IDLE_TIMEOUT,
         )?;
     }
@@ -3437,15 +3546,15 @@ fn drain_until_short_channel_ids_answered(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
     closed_channels: &HashSet<ChannelId>,
-    gossip: &mut GossipState,
+    implicit: &mut ImplicitRecvState<'_, impl BitcoinRpc>,
 ) -> Result<(), ExecuteError> {
-    while gossip.short_channel_ids_query_pending {
+    while implicit.gossip.short_channel_ids_query_pending {
         recv_implicit_bolt::<ReplyShortChannelIdsEnd>(
             conn,
             channel_states,
             revealed_pubkeys,
             closed_channels,
-            gossip,
+            implicit,
             RECV_IDLE_TIMEOUT,
         )?;
     }
@@ -3455,20 +3564,18 @@ fn drain_until_short_channel_ids_answered(
 
 /// Returns `true` if the target owes us a `channel_ready` message.
 ///
-/// A `channel_ready` is expected when a tracked channel's counterparty
-/// commitment is still at commitment number 0, the counterparty's next
-/// per-commitment point is unknown, the advertised funding outpoint pays the
-/// negotiated funding output, the funding transaction was mined only after we
-/// sent `funding_created`, we have not sent a signature the peer is required to
-/// reject, and it has at least `minimum_depth` confirmations (as specified in
-/// the received `accept_channel`).
+/// A `channel_ready` is expected when a tracked channel has not yet received
+/// one, the advertised funding outpoint pays the negotiated funding output, the
+/// funding transaction was mined only after we sent `funding_created`, we have
+/// not sent a signature the peer is required to reject, and it has at least
+/// `minimum_depth` confirmations (as specified in the received
+/// `accept_channel`).
 fn is_channel_ready_expected(
     channel_states: &HashMap<ChannelId, ChannelState>,
     bitcoin_cli: &mut impl BitcoinRpc,
 ) -> bool {
     channel_states.values().any(|state| {
-        state.counterparty_commitment_state().commitment_number == 0
-            && state.next_counterparty_per_commitment_point().is_none()
+        state.received_channel_ready_point.is_none()
             && state.is_funding_outpoint_valid
             && !state.was_funding_mined_prematurely
             && !state.sent_invalid_signature
@@ -3818,26 +3925,41 @@ fn plan_commitment_broadcast(
 /// Only the first `channel_ready` supplies the point; see the comment on the
 /// guard below for why a retransmission after a reconnect must not.
 ///
-/// # Errors
+/// The advertised alias and the channel's real `short_channel_id` are recorded
+/// in `revealed_scids` as owned by this channel, so `ChannelReadyOracle` can
+/// reject a later reuse by another channel.
 ///
-/// Returns [`Violation::UnknownChannel`] if no channel state exists for the
-/// message's `channel_id` and the channel was never one we closed. A
-/// `channel_ready` for a channel we have already closed is a stale message the
-/// target sent before the close and we only now read, so it is ignored.
+/// # Panics
+///
+/// Panics if no matching channel state exists. This should be unreachable, as
+/// `ChannelReadyOracle` reports such messages as a [`Violation`], and
+/// [`recv_non_ping`] ignores those for a channel we have already closed.
 fn record_recv_channel_ready(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
-    closed_channels: &HashSet<ChannelId>,
+    revealed_scids: &mut HashMap<ShortChannelId, ChannelId>,
+    funding_scid: Option<ShortChannelId>,
     channel_ready: &ChannelReady,
-) -> Result<(), Violation> {
-    let Some(state) = channel_states.get_mut(&channel_ready.channel_id) else {
-        // A `channel_ready` for a channel we closed crossed our teardown on the
-        // wire; ignore it. One for a channel we never funded is a violation.
-        if closed_channels.contains(&channel_ready.channel_id) {
-            return Ok(());
-        }
-        return Err(Violation::UnknownChannel(channel_ready.channel_id));
-    };
+) {
+    let state = channel_states
+        .get_mut(&channel_ready.channel_id)
+        .expect("ChannelReadyOracle guaranteed this channel_id exists");
+
+    // Record the advertised alias and the channel's real `short_channel_id` as
+    // owned by this channel, so `ChannelReadyOracle` can reject a later reuse
+    // by another channel.
+    if let Some(alias) = channel_ready.tlvs.short_channel_id {
+        revealed_scids.insert(alias, channel_ready.channel_id);
+    }
+    if let Some(real_scid) = funding_scid {
+        revealed_scids.insert(real_scid, channel_ready.channel_id);
+    }
+
+    // Only the first `channel_ready` sets this. `ChannelReadyOracle` checks
+    // resends against its point.
+    if state.received_channel_ready_point.is_none() {
+        state.received_channel_ready_point = Some(channel_ready.second_per_commitment_point);
+    }
 
     // Record the point only from the first `channel_ready`, which BOLT 2
     // requires the counterparty to retransmit after a reconnect. Past
@@ -3863,14 +3985,6 @@ fn record_recv_channel_ready(
     // Record the `second_per_commitment_point` as a per-commitment point the
     // target revealed, for commitment number 1. It is unique, so record its
     // only origin.
-    //
-    // TODO: Once we have the channel_ready oracle, flag a reused
-    // `second_per_commitment_point`, i.e. one already present in
-    // `revealed_pubkeys`, unless the entry is a `TargetPcp` for this same
-    // channel and commitment number. That exception allows the two legitimate
-    // repeats: the target may resend `channel_ready` with a different alias but
-    // the same point, and we may receive the same point again after a
-    // reconnection.
     revealed_pubkeys.insert(
         channel_ready.second_per_commitment_point,
         KeyOrigin::TargetPcp {
@@ -3884,8 +3998,6 @@ fn record_recv_channel_ready(
     if let Some(alias) = channel_ready.tlvs.short_channel_id {
         state.counterparty_scid_alias = Some(alias);
     }
-
-    Ok(())
 }
 
 /// Records gossip the target sends into `gossip`, and answers the gossip

@@ -8,8 +8,8 @@
 //! purpose is to create malformed program.
 
 use super::harness::{
-    PointSource, SampleOpenChannel, acceptor_funding_sk, opener_funding_sk,
-    opener_htlc_basepoint_sk,
+    PointSource, SampleOpenChannel, TEMPORARY_CHANNEL_ID, acceptor_funding_sk, funded_open_channel,
+    opener_funding_sk, opener_htlc_basepoint_sk, second_funded_open_channel,
 };
 use crate::executor::*;
 use smite_ir::Instruction;
@@ -182,8 +182,7 @@ pub fn negotiate_channel_program(oc: &SampleOpenChannel) -> Program {
 
 // -- Funding transaction --
 
-/// The funding amount and feerate the funding-flow programs negotiate.
-const FUNDING_SATOSHIS: u64 = 10_000_000;
+/// The funding transaction feerate used by the funding-flow programs.
 const FUNDING_FEERATE_PER_KW: u32 = 15_000;
 
 /// The variables a funding transaction fragment produces.
@@ -199,10 +198,11 @@ pub struct FundingTxVars {
     pub tx: usize,
 }
 
-/// Emits a `CreateFundingTransaction` for [`FUNDING_SATOSHIS`] at
+/// Emits a `CreateFundingTransaction` for [`funded_open_channel`], at
 /// [`FUNDING_FEERATE_PER_KW`].
 pub fn create_funding_tx(b: &mut ProgramBuilder) -> FundingTxVars {
-    create_funding_tx_with(b, FUNDING_SATOSHIS, FUNDING_FEERATE_PER_KW)
+    let funding_satoshis = funded_open_channel().message.funding_satoshis;
+    create_funding_tx_with(b, funding_satoshis, FUNDING_FEERATE_PER_KW)
 }
 
 /// Emits a `CreateFundingTransaction` between the opener and acceptor funding
@@ -270,9 +270,9 @@ pub fn send_funding_created(b: &mut ProgramBuilder) -> SentFundingCreated {
 /// Sends `funding_created` for `tx`, signed with the `PrivateKey` variable
 /// `signing_privkey`.
 ///
-/// The `temporary_channel_id` is the one `announced_open_channel` and
-/// `sample_funding_negotiation` use, so that the executor finds the negotiation
-/// whose commitment it must sign.
+/// The `temporary_channel_id` is [`TEMPORARY_CHANNEL_ID`], the one
+/// `announced_open_channel` and `funded_open_channel` use, so that the executor
+/// finds the negotiation whose commitment it must sign.
 pub fn send_funding_created_with(
     b: &mut ProgramBuilder,
     tx: FundingTxVars,
@@ -282,7 +282,7 @@ pub fn send_funding_created_with(
         Operation::LoadPrivateKey(opener_htlc_basepoint_sk().secret_bytes()),
         &[],
     );
-    let temporary_channel_id = b.append(Operation::LoadChannelId([0xbb; 32]), &[]);
+    let temporary_channel_id = b.append(Operation::LoadChannelId(TEMPORARY_CHANNEL_ID.0), &[]);
     let sent = b.append(
         Operation::SendFundingCreated { malformation: None },
         &[
@@ -309,23 +309,80 @@ pub fn send_funding_created_program() -> Program {
     b.build()
 }
 
-/// A program that sends `funding_created` and receives the peer's
-/// `funding_signed`.
-pub fn send_funding_created_and_recv_funding_signed_program() -> Program {
+/// The variables a funded channel produces.
+#[derive(Clone, Copy)]
+pub struct FundedChannel {
+    pub negotiated: NegotiatedChannel,
+    pub funding_created: SentFundingCreated,
+    /// The funded channel's ID from `RecvFundingSigned`.
+    pub channel_id: usize,
+}
+
+/// Negotiates [`funded_open_channel`], sends `funding_created` and receives the
+/// peer's `funding_signed`.
+pub fn fund_channel(b: &mut ProgramBuilder) -> FundedChannel {
+    let negotiated = negotiate_channel(b, &funded_open_channel());
+    let funding_created = send_funding_created(b);
+    let channel_id = b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+
+    FundedChannel {
+        negotiated,
+        funding_created,
+        channel_id,
+    }
+}
+
+/// A program that funds a channel.
+pub fn fund_channel_program() -> Program {
     let mut b = ProgramBuilder::new();
-    let funding_created = send_funding_created(&mut b);
-    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    fund_channel(&mut b);
 
     b.build()
 }
 
-/// A program that sends `funding_created`, receives `funding_signed`, mines
-/// `confirmations` blocks, and receives the target's `channel_ready`.
+/// A program that funds a channel, mines `confirmations` blocks, and receives
+/// the target's `channel_ready`.
 pub fn recv_channel_ready_program(confirmations: u8) -> Program {
     let mut b = ProgramBuilder::new();
-    let funding_created = send_funding_created(&mut b);
-    b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
+    fund_channel(&mut b);
     b.append(Operation::MineBlocks(confirmations), &[]);
+    b.append(Operation::RecvChannelReady, &[]);
+
+    b.build()
+}
+
+/// A program that negotiates [`funded_open_channel`] and
+/// [`second_funded_open_channel`], funds both, mines to their `minimum_depth`,
+/// and receives a `channel_ready` for each.
+pub fn recv_two_channel_ready_program() -> Program {
+    let second = second_funded_open_channel();
+
+    let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
+    negotiate_channel(&mut b, &second);
+    let first_funding_created = send_funding_created(&mut b);
+    b.append(Operation::RecvFundingSigned, &[first_funding_created.sent]);
+    let tx = create_funding_tx_with(
+        &mut b,
+        second.message.funding_satoshis,
+        FUNDING_FEERATE_PER_KW,
+    );
+    let temporary_channel_id = b.append(
+        Operation::LoadChannelId(second.message.temporary_channel_id.0),
+        &[],
+    );
+    let second_funding_created = b.append(
+        Operation::SendFundingCreated { malformation: None },
+        &[
+            tx.tx,
+            tx.opener_privkey,
+            tx.opener_privkey,
+            temporary_channel_id,
+        ],
+    );
+    b.append(Operation::RecvFundingSigned, &[second_funding_created]);
+    b.append(Operation::MineBlocks(6), &[]);
+    b.append(Operation::RecvChannelReady, &[]);
     b.append(Operation::RecvChannelReady, &[]);
 
     b.build()

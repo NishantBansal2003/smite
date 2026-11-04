@@ -2,6 +2,7 @@
 //! `bitcoind` instances via `bitcoin-cli`.
 
 use std::cmp::Ordering;
+use std::io;
 use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
@@ -49,6 +50,15 @@ pub struct TxBlockPosition {
     pub tx_index: u32,
 }
 
+/// Parsed response from `signrawtransactionwithwallet <hex>`.
+#[derive(Deserialize)]
+struct SignRawTransactionResponse {
+    /// Consensus-serialized transaction with every signable input signed.
+    hex: String,
+    /// Whether every input now has a complete signature set.
+    complete: bool,
+}
+
 /// Parsed response from `getrawtransaction <txid> 1`.
 #[derive(Deserialize)]
 struct RawTransactionInfo {
@@ -58,6 +68,8 @@ struct RawTransactionInfo {
     confirmations: u32,
     /// Omitted while the transaction is unconfirmed (in the mempool).
     blockhash: Option<String>,
+    /// Consensus-serialized transaction, always present.
+    hex: String,
 }
 
 /// Connection info for invoking `bitcoin-cli` against the regtest `bitcoind`
@@ -68,6 +80,9 @@ pub struct BitcoinCli {
     pub rpc_port: u16,
     /// Path passed to `bitcoin-cli -datadir`.
     pub bitcoind_dir: PathBuf,
+    /// Wallet that wallet RPCs act on, required once `bitcoind` has more than
+    /// one wallet loaded.
+    pub wallet: String,
 }
 
 impl BitcoinCli {
@@ -79,9 +94,28 @@ impl BitcoinCli {
         cmd.arg("-regtest")
             .arg(format!("-datadir={}", self.bitcoind_dir.display()))
             .arg(format!("-rpcport={}", self.rpc_port))
+            .arg(format!("-rpcwallet={}", self.wallet))
             .arg("-rpcuser=rpcuser")
             .arg("-rpcpassword=rpcpass");
         cmd
+    }
+
+    /// Runs `bitcoin-cli` with `args` and returns its trimmed stdout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `bitcoin-cli` fails to execute or exits non-zero,
+    /// carrying its stderr in the latter case.
+    pub fn call(&self, args: &[&str]) -> io::Result<String> {
+        let output = self.run().args(args).output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "bitcoin-cli {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
     /// Mines the given number of blocks.
@@ -320,6 +354,47 @@ impl BitcoinCli {
             .expect("getnewaddress should return a valid address")
     }
 
+    /// Signs the wallet-owned inputs of `tx` and leaves the rest untouched, so
+    /// unlike [`Self::sign_and_broadcast_tx`] signing need not be complete.
+    ///
+    /// # Panics
+    ///
+    /// - If `bitcoin-cli signrawtransactionwithwallet` fails to execute or
+    ///   exits non-zero, e.g. for a transaction with no inputs, which bitcoind
+    ///   cannot decode.
+    /// - If the command succeeds but its output is not valid JSON, or its `hex`
+    ///   field does not decode as a transaction.
+    #[must_use]
+    pub fn sign_tx(&self, tx: &Transaction) -> Transaction {
+        let signed = self.sign_raw_transaction_with_wallet(tx);
+        deserialize_hex(&signed.hex)
+            .expect("signrawtransactionwithwallet should return a valid transaction")
+    }
+
+    /// Runs `signrawtransactionwithwallet` and returns its parsed response.
+    ///
+    /// # Panics
+    ///
+    /// - If `bitcoin-cli signrawtransactionwithwallet` fails to execute or
+    ///   exits non-zero.
+    /// - If the command succeeds but its output is not valid JSON.
+    fn sign_raw_transaction_with_wallet(&self, tx: &Transaction) -> SignRawTransactionResponse {
+        let signed_out = self
+            .run()
+            .arg("signrawtransactionwithwallet")
+            .arg(serialize_hex(tx))
+            .output()
+            .expect("bitcoin-cli signrawtransactionwithwallet should not fail");
+        assert!(
+            signed_out.status.success(),
+            "bitcoin-cli signrawtransactionwithwallet failed: {}",
+            String::from_utf8_lossy(&signed_out.stderr)
+        );
+
+        serde_json::from_slice(&signed_out.stdout)
+            .expect("signrawtransactionwithwallet should return valid JSON")
+    }
+
     /// Signs and broadcasts a transaction, unless it is already confirmed.
     ///
     /// If the signed transaction is accepted by the mempool, it is broadcast
@@ -344,12 +419,6 @@ impl BitcoinCli {
     /// - If the broadcasted txid does not match the given transaction's txid.
     #[must_use]
     pub fn sign_and_broadcast_tx(&self, tx: &Transaction) -> Option<String> {
-        #[derive(Deserialize)]
-        struct SignRawTransactionResponse {
-            hex: String,
-            complete: bool,
-        }
-
         // A confirmed transaction may be broadcast again by the fuzzer. Its
         // inputs are spent, so the wallet can no longer fully sign it, skip
         // signing and broadcasting it again.
@@ -358,22 +427,7 @@ impl BitcoinCli {
             return None;
         }
 
-        let tx_hex = serialize_hex(tx);
-
-        let signed_out = self
-            .run()
-            .arg("signrawtransactionwithwallet")
-            .arg(&tx_hex)
-            .output()
-            .expect("bitcoin-cli signrawtransactionwithwallet should not fail");
-        assert!(
-            signed_out.status.success(),
-            "bitcoin-cli signrawtransactionwithwallet failed: {}",
-            String::from_utf8_lossy(&signed_out.stderr)
-        );
-
-        let signed_tx: SignRawTransactionResponse = serde_json::from_slice(&signed_out.stdout)
-            .expect("signrawtransactionwithwallet should return valid JSON");
+        let signed_tx = self.sign_raw_transaction_with_wallet(tx);
         // The fuzzer may re-broadcast a transaction whose inputs the wallet can
         // no longer fully sign (e.g. spent by an earlier broadcast that was not
         // yet deep enough to be caught by the confirmation check above). A
@@ -550,6 +604,20 @@ impl BitcoinCli {
             .trim()
             .parse()
             .expect("getblockcount should return a block height")
+    }
+
+    /// Returns the consensus-serialized transaction with the given txid, or
+    /// `None` if it is unknown to the node.
+    ///
+    /// # Panics
+    ///
+    /// - If the `bitcoin-cli getrawtransaction` command fails to execute.
+    /// - If the command succeeds but its output is not valid JSON or its `hex`
+    ///   field is not valid hex.
+    #[must_use]
+    pub fn get_raw_transaction(&self, txid: Txid) -> Option<Vec<u8>> {
+        let info = self.get_raw_transaction_info(txid)?;
+        Some(hex::decode(&info.hex).expect("getrawtransaction should return valid hex"))
     }
 
     /// Returns the position of the confirmed transaction with the given txid,

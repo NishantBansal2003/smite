@@ -42,6 +42,7 @@ pub use update_fee::UpdateFeeGenerator;
 pub use warning::SendWarningGenerator;
 
 use rand::Rng;
+use rand::seq::IndexedRandom;
 
 use super::builder::ProgramBuilder;
 
@@ -100,6 +101,42 @@ impl AnyGenerator {
         Self::SendWarning(SendWarningGenerator),
         Self::BroadcastCommitment(BroadcastCommitmentGenerator),
     ];
+
+    /// Relative pick weight for [`Self::choose`]; 0 disables.
+    #[must_use]
+    pub fn weight(&self) -> u32 {
+        match self {
+            Self::ChannelAnnouncement(_)
+            | Self::ChannelUpdate(_)
+            | Self::NodeAnnouncement(_)
+            | Self::OpenChannel(_)
+            | Self::FundingCreated(_)
+            | Self::ChannelReady(_)
+            | Self::FundingFlow(_)
+            | Self::CommitmentDance(_)
+            | Self::Reconnect(_)
+            | Self::ChannelClose(_)
+            | Self::LegacyClose(_)
+            | Self::UpdateFee(_)
+            | Self::GossipQuery(_)
+            | Self::AnnouncementSignatures(_)
+            | Self::SendError(_)
+            | Self::SendWarning(_)
+            | Self::BroadcastCommitment(_) => 10,
+        }
+    }
+
+    /// Picks a generator from `ALL` with probability proportional to its
+    /// [`Self::weight`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if every generator has a weight of zero.
+    pub fn choose(rng: &mut impl Rng) -> Self {
+        *Self::ALL
+            .choose_weighted(rng, Self::weight)
+            .expect("at least one generator must have non-zero weight")
+    }
 }
 
 impl Generator for AnyGenerator {
