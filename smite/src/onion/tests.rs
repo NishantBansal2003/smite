@@ -2,39 +2,81 @@
 
 use bitcoin::secp256k1::ecdh::SharedSecret;
 use bitcoin::secp256k1::{PublicKey, Scalar, Secp256k1, SecretKey};
-use serde_json::Value;
+use serde::Deserialize;
 
 use super::keys::hmac;
 use super::{
-    HopPayload, KeyType, ONION_VERSION, OnionBuilder, OnionError, OnionPacket,
+    HopPayload, KEY_SIZE, KeyType, ONION_VERSION, OnionBuilder, OnionError, OnionPacket,
     PAYMENT_HOP_PAYLOADS_SIZE, PaymentData, Peeled, apply_stream, derive_key,
     derive_shared_secrets, peel,
 };
-use crate::bolt::{BigSize, BoltError, ShortChannelId, WireFormat};
+use crate::bolt::{BigSize, BoltError, PAYMENT_ONION_PACKET_SIZE, ShortChannelId, WireFormat};
 
 /// The `onion-test.json` vector from the BOLT repository, verbatim.
-const ONION_TEST: &str = include_str!("vectors/onion-test.json");
+const ONION_TEST: &str = include_str!("test_vectors/onion-test.json");
 
 /// The `onion-error-test.json` vector from the BOLT repository, verbatim.
 ///
-/// Only its key derivation is checked here; the return packet it builds is
-/// covered once failure messages land.
-const ONION_ERROR_TEST: &str = include_str!("vectors/onion-error-test.json");
+/// Currently only its key derivation is checked.
+/// TODO: check the return packet once failure messages land.
+const ONION_ERROR_TEST: &str = include_str!("test_vectors/onion-error-test.json");
 
-fn vector() -> Value {
-    serde_json::from_str(ONION_TEST).expect("vector is valid JSON")
+/// `onion-test.json`: a route, the packet it builds, and each hop's private key.
+#[derive(Deserialize)]
+struct OnionTest {
+    generate: OnionTestRoute,
+    #[serde(with = "hex")]
+    onion: Vec<u8>,
+    /// Hop private keys, in route order.
+    decode: Vec<SecretKey>,
 }
 
-fn hex_field(value: &Value) -> Vec<u8> {
-    hex::decode(value.as_str().expect("field is a hex string")).expect("field is valid hex")
+#[derive(Deserialize)]
+struct OnionTestRoute {
+    session_key: SecretKey,
+    #[serde(with = "hex")]
+    associated_data: Vec<u8>,
+    hops: Vec<OnionTestHop>,
 }
 
-fn secret_key(value: &Value) -> SecretKey {
-    SecretKey::from_slice(&hex_field(value)).expect("vector key is valid")
+#[derive(Deserialize)]
+struct OnionTestHop {
+    pubkey: PublicKey,
+    /// The hop payload, prefixed with its `bigsize` length.
+    #[serde(with = "hex")]
+    payload: Vec<u8>,
 }
 
-fn public_key(value: &Value) -> PublicKey {
-    PublicKey::from_slice(&hex_field(value)).expect("vector key is valid")
+/// `onion-error-test.json`; the error packet itself is not decoded yet.
+#[derive(Deserialize)]
+struct OnionErrorTest {
+    generate: OnionErrorTestRoute,
+}
+
+#[derive(Deserialize)]
+struct OnionErrorTestRoute {
+    session_key: SecretKey,
+    hops: Vec<OnionErrorTestHop>,
+}
+
+#[derive(Deserialize)]
+struct OnionErrorTestHop {
+    pubkey: PublicKey,
+    hop_shared_secret: SharedSecret,
+    ammag_key: HexKey,
+    /// Only listed for the erring node.
+    um_key: Option<HexKey>,
+}
+
+#[derive(Deserialize)]
+struct HexKey(#[serde(with = "hex")] [u8; KEY_SIZE]);
+
+fn onion_test() -> OnionTest {
+    serde_json::from_str(ONION_TEST).expect("valid test vector file")
+}
+
+fn onion_error_test() -> OnionErrorTest {
+    serde_json::from_str(ONION_ERROR_TEST).expect("valid test vector file")
 }
 
 /// The vector's payloads carry their `bigsize` length prefix; the builder adds
@@ -97,54 +139,41 @@ fn peel_route(
 
 #[test]
 fn bolt4_vector_construct_matches_reference_packet() {
-    let vector = vector();
-    let generate = &vector["generate"];
-    let associated_data = hex_field(&generate["associated_data"]);
+    let vector = onion_test();
+    let generate = vector.generate;
 
-    let mut builder = OnionBuilder::new(secret_key(&generate["session_key"]))
-        .associated_data(associated_data.clone());
-    for hop in generate["hops"].as_array().expect("hops is an array") {
-        builder = builder.raw_hop(
-            public_key(&hop["pubkey"]),
-            strip_length_prefix(&hex_field(&hop["payload"])),
-        );
+    let mut builder =
+        OnionBuilder::new(generate.session_key).associated_data(generate.associated_data);
+    for hop in generate.hops {
+        builder = builder.raw_hop(hop.pubkey, strip_length_prefix(&hop.payload));
     }
 
     let built = builder.build().expect("vector route fits");
 
-    assert_eq!(
-        hex::encode(built.packet.encode()),
-        vector["onion"].as_str().expect("onion is a hex string"),
-    );
+    assert_eq!(built.packet.encode(), vector.onion);
 }
 
 #[test]
 fn bolt4_vector_peels_at_every_hop() {
-    let vector = vector();
-    let associated_data = hex_field(&vector["generate"]["associated_data"]);
-    let packet = OnionPacket::decode(&hex_field(&vector["onion"])).expect("vector packet decodes");
+    let vector = onion_test();
+    let packet = OnionPacket::decode(&vector.onion).expect("vector packet decodes");
 
-    let hop_keys: Vec<SecretKey> = vector["decode"]
-        .as_array()
-        .expect("decode is an array")
+    let expected: Vec<Vec<u8>> = vector
+        .generate
+        .hops
         .iter()
-        .map(secret_key)
+        .map(|hop| strip_length_prefix(&hop.payload))
         .collect();
 
-    let expected: Vec<Vec<u8>> = vector["generate"]["hops"]
-        .as_array()
-        .expect("hops is an array")
-        .iter()
-        .map(|hop| strip_length_prefix(&hex_field(&hop["payload"])))
-        .collect();
-
-    assert_eq!(peel_route(&packet, &hop_keys, &associated_data), expected);
+    assert_eq!(
+        peel_route(&packet, &vector.decode, &vector.generate.associated_data),
+        expected
+    );
 }
 
 #[test]
 fn bolt4_vector_hop_payload_decodes() {
-    let vector = vector();
-    let payload = strip_length_prefix(&hex_field(&vector["generate"]["hops"][0]["payload"]));
+    let payload = strip_length_prefix(&onion_test().generate.hops[0].payload);
 
     let decoded = HopPayload::decode(&payload).expect("vector payload decodes");
 
@@ -157,29 +186,21 @@ fn bolt4_vector_hop_payload_decodes() {
 
 #[test]
 fn bolt4_vector_derives_shared_secrets_and_keys() {
-    let vector: Value = serde_json::from_str(ONION_ERROR_TEST).expect("vector is valid JSON");
-    let generate = &vector["generate"];
-    let hops = generate["hops"].as_array().expect("hops is an array");
+    let generate = onion_error_test().generate;
 
-    let node_ids: Vec<PublicKey> = hops.iter().map(|hop| public_key(&hop["pubkey"])).collect();
-    let secrets = derive_shared_secrets(&secret_key(&generate["session_key"]), &node_ids)
-        .expect("vector keys blind");
+    let node_ids: Vec<PublicKey> = generate.hops.iter().map(|hop| hop.pubkey).collect();
+    let secrets =
+        derive_shared_secrets(&generate.session_key, &node_ids).expect("vector keys blind");
 
-    for (hop, secret) in hops.iter().zip(&secrets) {
+    for (hop, secret) in generate.hops.iter().zip(&secrets) {
+        assert_eq!(*secret, hop.hop_shared_secret);
         assert_eq!(
-            secret.secret_bytes()[..],
-            hex_field(&hop["hop_shared_secret"])
-        );
-        assert_eq!(
-            derive_key(KeyType::Ammag, &secret.secret_bytes())[..],
-            hex_field(&hop["ammag_key"]),
+            derive_key(KeyType::Ammag, &secret.secret_bytes()),
+            hop.ammag_key.0
         );
         // Only the erring node's `um` key is listed.
-        if let Some(um_key) = hop.get("um_key") {
-            assert_eq!(
-                derive_key(KeyType::Um, &secret.secret_bytes())[..],
-                hex_field(um_key)
-            );
+        if let Some(um_key) = &hop.um_key {
+            assert_eq!(derive_key(KeyType::Um, &secret.secret_bytes()), um_key.0);
         }
     }
 }
@@ -208,29 +229,32 @@ fn roundtrip_fills_the_packet_exactly() {
     // 20 hops * (1 length + 32 payload + 32 hmac) = 1300 bytes.
     let hops = 20;
     let (secrets, publics) = route(hops);
+    let payloads: Vec<Vec<u8>> = (0..hops)
+        .map(|i| vec![u8::try_from(i).unwrap(); 32])
+        .collect();
 
     let mut builder = OnionBuilder::new(session_key());
-    for public in &publics {
-        builder = builder.raw_hop(*public, vec![0xab; 32]);
+    for (public, payload) in publics.iter().zip(&payloads) {
+        builder = builder.raw_hop(*public, payload.clone());
     }
     let built = builder.build().expect("exactly full route fits");
 
-    assert_eq!(peel_route(&built.packet, &secrets, &[]).len(), hops);
+    assert_eq!(peel_route(&built.packet, &secrets, &[]), payloads);
 }
 
 #[test]
 fn build_rejects_payloads_that_overflow_the_packet() {
-    let (_, publics) = route(21);
+    let (_, publics) = route(1);
 
-    let mut builder = OnionBuilder::new(session_key());
-    for public in &publics {
-        builder = builder.raw_hop(*public, vec![0xab; 32]);
-    }
+    // 3-byte length prefix + 1266-byte payload + 32-byte HMAC is one byte too many.
+    let built = OnionBuilder::new(session_key())
+        .raw_hop(publics[0], vec![0xab; 1266])
+        .build();
 
     assert_eq!(
-        builder.build(),
+        built,
         Err(OnionError::PayloadsTooLong {
-            needed: 21 * 65,
+            needed: 1301,
             capacity: PAYMENT_HOP_PAYLOADS_SIZE as u64,
         })
     );
@@ -318,12 +342,21 @@ fn packet_decode_requires_exact_size() {
         .expect("route fits");
     let encoded = built.packet.encode();
 
-    assert_eq!(encoded.len(), super::PAYMENT_ONION_PACKET_SIZE);
+    assert_eq!(encoded.len(), PAYMENT_ONION_PACKET_SIZE);
     assert_eq!(
         OnionPacket::decode(&encoded[..encoded.len() - 1]),
         Err(OnionError::Bolt(BoltError::Truncated {
-            expected: super::PAYMENT_ONION_PACKET_SIZE,
-            actual: super::PAYMENT_ONION_PACKET_SIZE - 1,
+            expected: PAYMENT_ONION_PACKET_SIZE,
+            actual: PAYMENT_ONION_PACKET_SIZE - 1,
+        }))
+    );
+    let mut oversized = encoded.clone();
+    oversized.push(0);
+    assert_eq!(
+        OnionPacket::decode(&oversized),
+        Err(OnionError::Bolt(BoltError::Truncated {
+            expected: PAYMENT_ONION_PACKET_SIZE,
+            actual: PAYMENT_ONION_PACKET_SIZE + 1,
         }))
     );
     assert_eq!(OnionPacket::decode(&encoded).unwrap(), built.packet);
@@ -357,7 +390,7 @@ fn hop_payload_roundtrips_every_field() {
         amt_to_forward: Some(1_000_000),
         outgoing_cltv_value: Some(700_000),
         short_channel_id: Some(ShortChannelId::new(700_000, 3, 1)),
-        payment_data: Some(super::PaymentData {
+        payment_data: Some(PaymentData {
             payment_secret: [0x11; 32],
             total_msat: 2_000_000,
         }),
@@ -506,9 +539,13 @@ fn craft_packet(node_key: &SecretKey, plaintext: &[u8]) -> OnionPacket {
 fn peel_rejects_declared_lengths_that_overflow_the_packet() {
     let node_key = SecretKey::from_slice(&[3; 32]).unwrap();
 
-    // Lengths needing the 5- and 9-byte bigsize encodings, and the largest
-    // length a bigsize can declare at all.
     for (prefix, length) in [
+        // The shortest length that overflows: 3 + 1266 + 32 = 1301 bytes.
+        (vec![0xfd, 0x04, 0xf2], 1266u64),
+        // Longer than `hop_payloads` itself.
+        (vec![0xfd, 0x05, 0x15], 1301u64),
+        // Lengths needing the 5- and 9-byte bigsize encodings, and the largest
+        // length a bigsize can declare at all.
         (vec![0xfe, 0x00, 0x01, 0x00, 0x00], 0x1_0000u64),
         (vec![0xff, 0, 0, 0, 1, 0, 0, 0, 0], 0x1_0000_0000u64),
         (

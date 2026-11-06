@@ -13,7 +13,7 @@ const TLV_UPFRONT_SHUTDOWN_SCRIPT: u64 = 0;
 const TLV_CHANNEL_TYPE: u64 = 1;
 
 /// Channel flag requesting that the channel be announced to the network.
-const ANNOUNCE_CHANNEL_FLAG: u8 = 1;
+pub const ANNOUNCE_CHANNEL_FLAG: u8 = 1;
 
 /// BOLT 2 `open_channel` message (type 32).
 ///

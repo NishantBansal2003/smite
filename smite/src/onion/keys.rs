@@ -1,4 +1,4 @@
-//! BOLT 4 shared secrets, key derivation and pseudo-random byte streams.
+//! BOLT 4 key derivation and pseudo-random byte streams.
 
 use bitcoin::hashes::hmac::{Hmac, HmacEngine};
 use bitcoin::hashes::sha256::Hash as Sha256;
@@ -6,8 +6,11 @@ use bitcoin::hashes::{Hash, HashEngine};
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 
-/// Size of a key and HMAC in bytes.
+/// Size of a key in bytes.
 pub const KEY_SIZE: usize = 32;
+
+/// Size of an HMAC-SHA256 output in bytes.
+pub const HMAC_SIZE: usize = 32;
 
 /// The BOLT 4 key types derived from a shared secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +58,7 @@ pub fn derive_key(key_type: KeyType, secret: &[u8; KEY_SIZE]) -> [u8; KEY_SIZE] 
 
 /// Computes `HMAC-SHA256(key, parts...)`.
 #[must_use]
-pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; KEY_SIZE] {
+pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; HMAC_SIZE] {
     let mut engine = HmacEngine::<Sha256>::new(key);
     for part in parts {
         engine.input(part);

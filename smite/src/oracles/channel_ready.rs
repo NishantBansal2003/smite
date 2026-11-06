@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_ready_real_scid_reuses_another_channels_alias_fails() {
+    fn channel_ready_real_scid_collides_another_channels_alias_fails() {
         let origin = ChannelId::new([2u8; 32]);
         let inputs = OracleInputs {
             revealed_scids: HashMap::from([(FUNDING_SCID, origin)]),

@@ -29,13 +29,18 @@ const MAX_DUST_LIMIT_SATOSHIS: u64 = 10_000;
 // close, so values above this (~2 weeks) are considered unreasonably large.
 const MAX_TO_SELF_DELAY: u16 = 2016;
 
+// Bitcoin Core's default minimum relay feerate is 100 sat/kvB, i.e. 25 sat/kw.
+// Core computes the required fee from vsize and rounds it up, while BOLT 3
+// rounds the fee down, so exactly 25 sat/kw can fall short. 27 is the smallest
+// feerate that meets the relay floor at every BOLT 3 commitment and HTLC
+// transaction weight, the transactions `feerate_per_kw` pays for. A commitment
+// below this may not propagate, so values below this are considered
+// unreasonably small for non-0FC channels.
+const MIN_FEERATE_PER_KW: u32 = 27;
+
 // A short delay leaves too little time to punish a revoked commitment, so
 // values below this (~1 day) are considered unreasonably small.
 const MIN_TO_SELF_DELAY: u16 = 144;
-
-// A commitment below the relay floor may not propagate, so values below this
-// are considered unreasonably small for non-0FC channels.
-const MIN_FEERATE_PER_KW: u32 = 253;
 
 // A shallow depth leaves the funding transaction open to double-spending via
 // a reorg, so non-zeroconf values below this are considered unreasonably small.
@@ -328,21 +333,17 @@ fn verify_accept_channel(
         return Err("accept_channel channel_type does not match open_channel".to_string());
     }
 
-    // Check that option_zeroconf has a minimum depth of 0.
-    if channel_type.supports_feature(Features::OPTION_ZEROCONF) && accept_channel.minimum_depth != 0
-    {
-        return Err(format!(
-            "option_zeroconf requires minimum_depth to be 0, but got {}",
-            accept_channel.minimum_depth,
-        ));
-    }
-
-    // Check that a non-zeroconf channel has a reasonable minimum depth for its
-    // capacity.
+    // Check that minimum_depth is 0 when `option_zeroconf` is negotiated, and
+    // that it is reasonable for the channel capacity otherwise.
     let min_depth = min_minimum_depth(open_channel.funding_satoshis);
-    if !channel_type.supports_feature(Features::OPTION_ZEROCONF)
-        && accept_channel.minimum_depth < min_depth
-    {
+    if channel_type.supports_feature(Features::OPTION_ZEROCONF) {
+        if accept_channel.minimum_depth != 0 {
+            return Err(format!(
+                "option_zeroconf requires minimum_depth to be 0, but got {}",
+                accept_channel.minimum_depth,
+            ));
+        }
+    } else if accept_channel.minimum_depth < min_depth {
         return Err(format!(
             "non-zeroconf channel with capacity {} sat requires minimum_depth of at least {min_depth}, but got {}",
             open_channel.funding_satoshis, accept_channel.minimum_depth,
@@ -550,7 +551,10 @@ fn min_minimum_depth(capacity_satoshis: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bolt::{AcceptChannelTlvs, CHAIN_HASH_SIZE, OpenChannelTlvs, TemporaryChannelId};
+    use crate::bolt::{
+        ANNOUNCE_CHANNEL_FLAG, AcceptChannelTlvs, CHAIN_HASH_SIZE, OpenChannelTlvs,
+        TemporaryChannelId,
+    };
     use bitcoin::hashes::Hash;
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use bitcoin::{PubkeyHash, ScriptBuf, WPubkeyHash};
@@ -946,7 +950,7 @@ mod tests {
             Some(&pending_negotiation(oc)),
             &sample_negotiated_features(),
             &HashMap::new(),
-            "invalid open_channel: feerate_per_kw 252 is below the minimum of 253 without zero_fee_commitments",
+            "invalid open_channel: feerate_per_kw 26 is below the minimum of 27 without zero_fee_commitments",
         );
     }
 
@@ -967,7 +971,7 @@ mod tests {
     #[test]
     fn open_channel_option_scid_alias_for_public_channel() {
         let mut oc = open_channel();
-        oc.channel_flags = 1;
+        oc.channel_flags = ANNOUNCE_CHANNEL_FLAG;
         oc.tlvs.channel_type = Some(ChannelTypeVariant::StaticRemoteKeyScidAlias.encode());
 
         assert_fail(
@@ -1187,10 +1191,10 @@ mod tests {
 
         assert_fail(
             &ac,
-            Some(&pending_negotiation(open_channel())),
+            Some(&pending_negotiation(oc)),
             &sample_negotiated_features(),
             &HashMap::new(),
-            "invalid accept_channel: non-zeroconf channel with capacity 10000000 sat requires minimum_depth of at least 3, but got 2",
+            "invalid accept_channel: non-zeroconf channel with capacity 125000 sat requires minimum_depth of at least 3, but got 2",
         );
     }
 

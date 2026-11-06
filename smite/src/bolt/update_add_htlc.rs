@@ -1,6 +1,6 @@
 //! BOLT 2 `update_add_htlc` message.
 
-use crate::onion::PAYMENT_ONION_PACKET_SIZE;
+use super::PAYMENT_ONION_PACKET_SIZE;
 
 use super::tlv::TlvStream;
 use super::types::{ChannelId, SHA256_HASH_SIZE};

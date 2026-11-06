@@ -10,10 +10,10 @@ mod payload;
 #[cfg(test)]
 mod tests;
 
-pub use keys::{KEY_SIZE, KeyType, apply_stream, derive_key, hmac};
+pub use keys::{HMAC_SIZE, KEY_SIZE, KeyType, apply_stream, derive_key, hmac};
 pub use packet::{
-    BuiltOnion, HMAC_SIZE, Hop, ONION_VERSION, OnionBuilder, OnionPacket,
-    PAYMENT_HOP_PAYLOADS_SIZE, PAYMENT_ONION_PACKET_SIZE, Peeled, derive_shared_secrets, peel,
+    BuiltOnion, Hop, ONION_VERSION, OnionBuilder, OnionPacket, PAYMENT_HOP_PAYLOADS_SIZE, Peeled,
+    derive_shared_secrets, peel,
 };
 pub use payload::{HopPayload, PaymentData};
 

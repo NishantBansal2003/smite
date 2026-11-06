@@ -1,7 +1,7 @@
 //! BOLT 3 commitment transaction construction and signing.
 
 use super::funding::build_funding_witness_script;
-use crate::bolt::{AcceptChannel, Features, OpenChannel};
+use crate::bolt::{AcceptChannel, Features, OpenChannel, SHA256_HASH_SIZE};
 
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::ripemd160::Hash as Ripemd160;
@@ -66,7 +66,7 @@ pub enum CommitmentError {
 }
 
 /// Identifies the channel participant relative to the funding flow.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Opener,
     Acceptor,
@@ -122,7 +122,7 @@ pub struct ChannelConfig {
 
 /// An in-flight HTLC that appears (subject to dust trimming) as an output in
 /// the commitment transaction.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Htlc {
     /// HTLC ID, unique per channel and offering direction.
     pub id: u64,
@@ -136,7 +136,7 @@ pub struct Htlc {
     /// The expiry height of the HTLC.
     pub cltv_expiry: u32,
     /// `SHA256` of the payment preimage.
-    pub payment_hash: [u8; 32],
+    pub payment_hash: [u8; SHA256_HASH_SIZE],
 }
 
 /// An HTLC update that has been queued but not yet applied to a commitment.
@@ -179,7 +179,7 @@ pub struct ChannelHtlcUpdates {
 /// State of `local_side`'s commitment transaction.
 ///
 /// Each side has its own commitment state, so the commitment number, fee rate,
-/// and balances may differ until both sides have caught up.
+/// balances, and in-flight HTLCs may differ until both sides have caught up.
 #[derive(Clone)]
 pub struct CommitmentState {
     /// Side whose commitment transaction this state is for.
@@ -202,16 +202,6 @@ pub struct CommitmentState {
     pub acceptor_balance_msat: u64,
     /// In-flight HTLCs offered in either direction.
     pub htlcs: Vec<Htlc>,
-}
-
-impl CommitmentState {
-    /// Returns a mutable reference to the given side's balance.
-    fn balance_msat_mut(&mut self, side: Side) -> &mut u64 {
-        match side {
-            Side::Opener => &mut self.opener_balance_msat,
-            Side::Acceptor => &mut self.acceptor_balance_msat,
-        }
-    }
 }
 
 /// The counterparty's signatures on the holder's commitment transaction,
@@ -1353,6 +1343,46 @@ impl ChannelConfig {
     }
 }
 
+impl Htlc {
+    /// Converts the HTLC amount from millisatoshis to satoshis.
+    #[must_use]
+    pub const fn amount(&self) -> Amount {
+        Amount::from_sat(self.amount_msat / 1000)
+    }
+}
+
+impl CommitmentState {
+    /// Returns a mutable reference to the given side's balance.
+    fn balance_msat_mut(&mut self, side: Side) -> &mut u64 {
+        match side {
+            Side::Opener => &mut self.opener_balance_msat,
+            Side::Acceptor => &mut self.acceptor_balance_msat,
+        }
+    }
+
+    /// Removes the in-flight HTLC that `offerer` added with the given `id`,
+    /// returning it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommitmentError::HtlcNotFound`] if no in-flight HTLC matches
+    /// `id` and `offerer`.
+    fn remove_htlc(&mut self, id: u64, offerer: Side) -> Result<Htlc, CommitmentError> {
+        // The target is currently the only side that sends HTLC resolutions, so
+        // a resolution for an unknown HTLC means the target is misbehaving; we
+        // surface it as `HtlcNotFound`. Once we send our own resolutions, we
+        // should skip this error for those, since we cannot shift the balance
+        // and the resulting broken commitment would otherwise be masked as an
+        // invalid signature.
+        let pos = self
+            .htlcs
+            .iter()
+            .position(|h| h.id == id && h.offerer == offerer)
+            .ok_or(CommitmentError::HtlcNotFound)?;
+        Ok(self.htlcs.remove(pos))
+    }
+}
+
 impl ChannelCommitments {
     /// Returns the state of the given side's commitment.
     #[must_use]
@@ -1389,6 +1419,13 @@ impl ChannelCommitments {
             return Err(CommitmentError::DuplicateHtlc);
         }
         let offerer_balance = state.balance_msat_mut(htlc.offerer);
+        // According to the spec, the target should reject an `update_add_htlc`
+        // if it exceeds the offerer's balance, leaves the offerer below its
+        // channel reserve, or leaves the funder unable to cover the commitment
+        // fee. We only guard the balance here: if the HTLC exceeds it, the
+        // balance would underflow below zero, so we error out rather than build
+        // a commitment from a broken balance that would otherwise be masked as
+        // an invalid signature.
         *offerer_balance = offerer_balance
             .checked_sub(htlc.amount_msat)
             .ok_or(CommitmentError::HtlcExceedsBalance)?;
@@ -1411,12 +1448,7 @@ impl ChannelCommitments {
         offerer: Side,
     ) -> Result<(), CommitmentError> {
         let state = self.state_mut(side);
-        let pos = state
-            .htlcs
-            .iter()
-            .position(|h| h.id == id && h.offerer == offerer)
-            .ok_or(CommitmentError::HtlcNotFound)?;
-        let htlc = state.htlcs.remove(pos);
+        let htlc = state.remove_htlc(id, offerer)?;
         *state.balance_msat_mut(htlc.offerer.other()) += htlc.amount_msat;
         Ok(())
     }
@@ -1431,12 +1463,7 @@ impl ChannelCommitments {
     /// `id` and `offerer`.
     pub fn fail_htlc(&mut self, side: Side, id: u64, offerer: Side) -> Result<(), CommitmentError> {
         let state = self.state_mut(side);
-        let pos = state
-            .htlcs
-            .iter()
-            .position(|h| h.id == id && h.offerer == offerer)
-            .ok_or(CommitmentError::HtlcNotFound)?;
-        let htlc = state.htlcs.remove(pos);
+        let htlc = state.remove_htlc(id, offerer)?;
         *state.balance_msat_mut(htlc.offerer) += htlc.amount_msat;
         Ok(())
     }
@@ -1476,12 +1503,6 @@ impl Htlc {
         let stage_fee = htlc_tx_fee_sat(channel_type, feerate_per_kw, self.is_offered(local_side));
         let amount_sat = self.amount_msat / 1000;
         amount_sat < dust_limit_satoshis.saturating_add(stage_fee)
-    }
-
-    /// Converts the HTLC amount from millisatoshis to satoshis.
-    #[must_use]
-    pub const fn amount(&self) -> Amount {
-        Amount::from_sat(self.amount_msat / 1000)
     }
 }
 

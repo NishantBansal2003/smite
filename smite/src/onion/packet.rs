@@ -6,9 +6,9 @@ use bitcoin::secp256k1::ecdh::SharedSecret;
 use bitcoin::secp256k1::{PublicKey, Scalar, Secp256k1, SecretKey};
 
 use super::OnionError;
-use super::keys::{KeyType, apply_stream, derive_key, hmac};
+use super::keys::{HMAC_SIZE, KeyType, apply_stream, derive_key, hmac};
 use super::payload::HopPayload;
-use crate::bolt::{BigSize, BoltError, PUBLIC_KEY_SIZE, WireFormat};
+use crate::bolt::{BigSize, BoltError, PAYMENT_ONION_PACKET_SIZE, PUBLIC_KEY_SIZE, WireFormat};
 
 /// The only onion packet version defined by BOLT 4.
 pub const ONION_VERSION: u8 = 0;
@@ -19,12 +19,10 @@ pub const ONION_VERSION: u8 = 0;
 /// onion packets in general.
 pub const PAYMENT_HOP_PAYLOADS_SIZE: usize = 1300;
 
-/// Size of the packet HMAC in bytes.
-pub const HMAC_SIZE: usize = 32;
-
-/// Total serialized size of a payment onion packet in bytes.
-pub const PAYMENT_ONION_PACKET_SIZE: usize =
-    1 + PUBLIC_KEY_SIZE + PAYMENT_HOP_PAYLOADS_SIZE + HMAC_SIZE;
+// Keep `bolt`'s packet size in sync with this layout.
+const _: () = assert!(
+    PAYMENT_ONION_PACKET_SIZE == 1 + PUBLIC_KEY_SIZE + PAYMENT_HOP_PAYLOADS_SIZE + HMAC_SIZE
+);
 
 /// Size of the working buffer a hop deobfuscates into: `hop_payloads` plus the
 /// zero padding appended before decryption.
@@ -71,10 +69,10 @@ impl OnionPacket {
             .into());
         }
         let mut cursor = data;
-        let version = u8::read(&mut cursor)?;
-        let public_key = PublicKey::read(&mut cursor)?;
-        let hop_payloads: [u8; PAYMENT_HOP_PAYLOADS_SIZE] = WireFormat::read(&mut cursor)?;
-        let hmac: [u8; HMAC_SIZE] = WireFormat::read(&mut cursor)?;
+        let version = WireFormat::read(&mut cursor)?;
+        let public_key = WireFormat::read(&mut cursor)?;
+        let hop_payloads = WireFormat::read(&mut cursor)?;
+        let hmac = WireFormat::read(&mut cursor)?;
         Ok(Self {
             version,
             public_key,
@@ -168,7 +166,7 @@ impl OnionBuilder {
     /// # Errors
     ///
     /// Returns [`OnionError::NoHops`] for an empty route,
-    /// [`OnionError::PayloadsTooLong`] if the payloads exceed 1300 bytes, and
+    /// [`OnionError::PayloadsTooLong`] if the payloads exceed `PAYMENT_HOP_PAYLOADS_SIZE` bytes, and
     /// [`OnionError::KeyBlindingFailed`] if key blinding yields an invalid key.
     pub fn build(&self) -> Result<BuiltOnion, OnionError> {
         if self.hops.is_empty() {
@@ -430,8 +428,8 @@ fn blind_node_key(node_key: &SecretKey, path_key: &PublicKey) -> Result<SecretKe
         .map_err(|_| OnionError::KeyBlindingFailed)
 }
 
-/// The BOLT 4 `shift_size`: bytes a payload of `payload_len` occupies in
-/// `hop_payloads`: its `bigsize` length prefix, the payload itself, and the
+/// Returns how many bytes a hop takes up in `hop_payloads` (BOLT 4's
+/// `shift_size`), counting the `bigsize` length prefix, the payload, and the
 /// next hop's HMAC.
 fn shift_size(payload_len: usize) -> usize {
     BigSize::new(payload_len as u64)

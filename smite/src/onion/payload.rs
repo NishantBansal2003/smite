@@ -52,7 +52,7 @@ impl WireFormat for PaymentData {
     /// Returns `Truncated` if the secret is incomplete, or a truncated-integer
     /// error if `total_msat` is malformed.
     fn read(data: &mut &[u8]) -> Result<Self, BoltError> {
-        let payment_secret: [u8; SHA256_HASH_SIZE] = WireFormat::read(data)?;
+        let payment_secret = WireFormat::read(data)?;
         let total_msat = Tu64::read(data)?;
         Ok(Self {
             payment_secret,
@@ -94,7 +94,7 @@ pub struct HopPayload {
 }
 
 impl HopPayload {
-    /// A payload instructing an intermediate hop to forward over `scid`.
+    /// A payload instructing an intermediate hop to forward over `short_channel_id`.
     #[must_use]
     pub fn forward(
         short_channel_id: ShortChannelId,

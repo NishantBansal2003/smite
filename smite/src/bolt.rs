@@ -74,7 +74,7 @@ pub use gossip_queries::{
 pub use gossip_timestamp_filter::GossipTimestampFilter;
 pub use init::{Init, InitTlvs};
 pub use node_announcement::NodeAnnouncement;
-pub use open_channel::{OpenChannel, OpenChannelTlvs};
+pub use open_channel::{ANNOUNCE_CHANNEL_FLAG, OpenChannel, OpenChannelTlvs};
 pub use open_channel2::{OpenChannel2, OpenChannel2Tlvs};
 pub use ping::Ping;
 pub use pong::Pong;
@@ -93,9 +93,9 @@ pub use tx_remove_output::TxRemoveOutput;
 pub use tx_signatures::{TxSignatures, TxSignaturesTlvs};
 pub use types::{
     BigSize, CHAIN_HASH_SIZE, CHANNEL_ID_SIZE, COMPACT_SIGNATURE_SIZE, ChannelId,
-    ChannelTypeVariant, MAX_MESSAGE_SIZE, PER_COMMITMENT_SECRET_SIZE, PUBLIC_KEY_SIZE,
-    REGTEST_CHAIN_HASH, SHA256_HASH_SIZE, SHORT_CHANNEL_ID_SIZE, ShortChannelId, TXID_SIZE,
-    TemporaryChannelId, Tu32, Tu64,
+    ChannelTypeVariant, MAX_MESSAGE_SIZE, PAYMENT_ONION_PACKET_SIZE, PER_COMMITMENT_SECRET_SIZE,
+    PUBLIC_KEY_SIZE, REGTEST_CHAIN_HASH, SHA256_HASH_SIZE, SHORT_CHANNEL_ID_SIZE, ShortChannelId,
+    TXID_SIZE, TemporaryChannelId, Tu32, Tu64,
 };
 pub use update_add_htlc::{UpdateAddHtlc, UpdateAddHtlcTlvs};
 pub use update_fail_htlc::{UpdateFailHtlc, UpdateFailHtlcTlvs};
@@ -771,7 +771,6 @@ pub fn message_with_type(msg_type: MessageType, payload: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use crate::onion::PAYMENT_ONION_PACKET_SIZE;
 
     use super::*;
     use bitcoin::Txid;
