@@ -49,8 +49,10 @@ impl Oracle<ChannelReadyContext<'_>> for ChannelReadyOracle {
         // Check that the target countersigned our commitment before declaring
         // the channel ready. Without a `funding_signed` we hold no valid
         // commitment transaction, so a channel the target treats as ready
-        // leaves our funding output spendable only with its cooperation.
-        if !channel.funding_signed_received {
+        // leaves our funding output spendable only with its cooperation. After
+        // a reconnect, a `funding_signed` sent on the old connection may have
+        // gone unread, so its absence proves nothing.
+        if !channel.funding_signed_received && !channel.reconnected_before_funding_signed {
             return Err(Violation::InvalidChannelReady(
                 context.channel_ready.channel_id,
                 "no funding_signed was received for this channel".to_string(),

@@ -1144,6 +1144,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
 
                 Operation::SendShutdown => {
                     let sd = build_shutdown(&variables, &instr.inputs);
+                    let channel_id = sd.channel_id;
                     let encoded = Message::Shutdown(sd).encode();
                     log::debug!(
                         "[{:?}] SendShutdown: {} bytes",
@@ -1151,6 +1152,17 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         encoded.len()
                     );
                     self.conn.send_message(&encoded)?;
+                    // A target may discard a channel shut down before
+                    // `funding_created` (LDK does), so a later `open_channel`
+                    // may reuse its `temporary_channel_id`.
+                    if let Some(negotiation) = self.negotiations.get_mut(&channel_id)
+                        && negotiation
+                            .live
+                            .as_ref()
+                            .is_some_and(|pending| !pending.funding_built)
+                    {
+                        negotiation.fail();
+                    }
                     Some(Variable::SentShutdown)
                 }
 
@@ -2492,6 +2504,9 @@ fn reconnect(
     for state in channel_states.values_mut() {
         if !state.funding_signed_received {
             state.reconnected_before_funding_signed = true;
+        }
+        if state.unowed_revocation_point.is_some() {
+            state.reconnected_after_unowed_revocation = true;
         }
     }
 
@@ -4275,7 +4290,7 @@ fn record_recv_commitment_signed(
     // `channel_ready` advertised. The one it verifies against is the one the
     // counterparty kept, so it becomes the commitment's point from here on.
     let alternatives = std::mem::take(&mut state.alternative_holder_points);
-    let verified = signs_commitment(state)
+    let mut verified = signs_commitment(state)
         || signs_after_lost_revocation(state)?
         || alternatives.into_iter().any(|point| {
             state
@@ -4283,6 +4298,25 @@ fn record_recv_commitment_signed(
                 .update_per_commitment_point(holder_side, point);
             signs_commitment(state)
         });
+
+    // A `revoke_and_ack` we sent before owing one may have been taken as
+    // revoking a `commitment_signed` that a reconnect then dropped unread. The
+    // counterparty then signs the commitment after it, on that revocation's
+    // point, and awaits our revocation of the one we never saw.
+    if !verified
+        && state.reconnected_after_unowed_revocation
+        && let Some(point) = state.unowed_revocation_point
+    {
+        state
+            .commitments
+            .update_per_commitment_point(holder_side, point);
+        state.commitments.advance_commitment_number(holder_side);
+        verified = signs_commitment(state);
+        if verified {
+            state.unowed_revocation_point = None;
+            state.reconnected_after_unowed_revocation = false;
+        }
+    }
     if !verified {
         return Err(Violation::InvalidCommitmentSigned(
             commitment_signed.channel_id,
@@ -4303,6 +4337,7 @@ fn record_recv_commitment_signed(
     if let Some(point) = state.unowed_revocation_point.take() {
         *state.next_holder_per_commitment_point_mut() = Some(point);
         state.revoke_htlc_updates(holder_side);
+        state.reconnected_after_unowed_revocation = false;
     }
 
     Ok(())

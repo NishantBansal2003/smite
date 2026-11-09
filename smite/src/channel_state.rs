@@ -89,6 +89,11 @@ pub struct ChannelState {
     /// it buffered our messages until its channel became active. It then
     /// takes the `revoke_and_ack` as revoking the commitment it just signed.
     pub unowed_revocation_point: Option<PublicKey>,
+    /// Whether we reconnected while `unowed_revocation_point` was set. The
+    /// `commitment_signed` the counterparty took it as revoking may then have
+    /// been dropped with the old connection unread, so its next one signs the
+    /// commitment after that.
+    pub reconnected_after_unowed_revocation: bool,
     /// The last `per_commitment_secret` the counterparty revealed to us in a
     /// `revoke_and_ack`, or `None` if it has revealed none. A
     /// `channel_reestablish` we send echoes it as `your_last_per_commitment_secret`
@@ -133,6 +138,7 @@ impl ChannelState {
             counterparty_scid_alias: None,
             alternative_holder_points: Vec::new(),
             unowed_revocation_point: None,
+            reconnected_after_unowed_revocation: false,
             counterparty_last_revealed_secret: None,
             holder_commitment_sig: None,
             revoked_holder_commitments: Vec::new(),
