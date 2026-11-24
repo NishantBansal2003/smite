@@ -1075,7 +1075,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "ldk-node"
 version = "0.8.0+git"
-source = "git+https://github.com/lightningdevkit/ldk-node?rev=79e4d92ae73c753dd64ee68ed8cb599cda8af8c7#79e4d92ae73c753dd64ee68ed8cb599cda8af8c7"
+source = "git+https://github.com/lightningdevkit/ldk-node?rev=fb63dfe932b403fc072ed055e0b5d62a4621ae0d#fb63dfe932b403fc072ed055e0b5d62a4621ae0d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

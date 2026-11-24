@@ -2,7 +2,7 @@ FROM debian:bookworm AS builder
 
 # Build arguments
 ARG LLVM_V=19
-ARG CLN_VERSION=v26.06.10
+ARG CLN_VERSION=85dcf199c0b897d47c7bdea3ec04b66da55eaec6
 ARG BITCOIN_VERSION=31.2
 
 ENV LLVM_V=${LLVM_V}
@@ -69,8 +69,9 @@ RUN wget https://bitcoincore.org/bin/bitcoin-core-${BITCOIN_VERSION}/bitcoin-${B
     rm -rf bitcoin-${BITCOIN_VERSION}*
 
 # Clone CLN and build with AFL instrumentation.
-RUN git clone --depth 1 --branch ${CLN_VERSION} --recurse-submodules \
-    https://github.com/ElementsProject/lightning.git /cln
+RUN git clone https://github.com/ElementsProject/lightning.git /cln \
+    && git -C /cln checkout ${CLN_VERSION} \
+    && git -C /cln submodule update --init --recursive
 WORKDIR /cln
 RUN pip3 install --break-system-packages mako
 # Patch connectd to remove a 5s delay that occurs when disconnecting from peers.

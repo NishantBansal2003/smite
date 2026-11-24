@@ -1,9 +1,9 @@
 diff --git a/lightningd/chaintopology.c b/lightningd/chaintopology.c
-index e59b9c635..f1ae3e440 100644
+index d703c4387..6384f2a45 100644
 --- a/lightningd/chaintopology.c
 +++ b/lightningd/chaintopology.c
-@@ -1128,6 +1128,30 @@ static void try_extend_tip(struct chain_topology *topo)
- 				     get_new_block, topo);
+@@ -1145,6 +1145,30 @@ static void try_extend_tip(struct chain_topology *topo)
+ 	trace_span_suspend(topo);
  }
  
 +static struct command_result *json_syncblocks(struct command *cmd,

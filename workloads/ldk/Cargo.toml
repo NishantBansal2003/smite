@@ -9,7 +9,7 @@ edition = "2024"
 panic = "abort"
 
 [dependencies]
-ldk-node = { git = "https://github.com/lightningdevkit/ldk-node", rev = "79e4d92ae73c753dd64ee68ed8cb599cda8af8c7" }
+ldk-node = { git = "https://github.com/lightningdevkit/ldk-node", rev = "fb63dfe932b403fc072ed055e0b5d62a4621ae0d" }
 libc = "0.2"
 
 [lints]

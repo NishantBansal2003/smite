@@ -2,7 +2,7 @@
 FROM eclipse-temurin:21 AS builder
 
 # Build arguments
-ARG ECLAIR_VERSION=v0.14.6
+ARG ECLAIR_VERSION=c96c3d4483d5627fd1680fef4df7ac163b3b2046
 ARG BITCOIN_VERSION=31.2
 
 # Install build dependencies.
@@ -28,7 +28,8 @@ RUN wget https://bitcoincore.org/bin/bitcoin-core-${BITCOIN_VERSION}/bitcoin-${B
     rm -rf bitcoin-${BITCOIN_VERSION}*
 
 # Clone and build Eclair.
-RUN git clone --depth 1 --branch ${ECLAIR_VERSION} https://github.com/ACINQ/eclair.git /eclair-src
+RUN git clone https://github.com/ACINQ/eclair.git /eclair-src \
+    && git -C /eclair-src checkout ${ECLAIR_VERSION}
 WORKDIR /eclair-src
 # Make eclair react to new blocks faster so scenarios see block events
 # with minimal latency: poll bitcoind's ZMQ socket every 50ms instead

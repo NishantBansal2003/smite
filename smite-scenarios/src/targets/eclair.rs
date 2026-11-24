@@ -151,7 +151,9 @@ impl EclairTarget {
             cmd.env("LD_PRELOAD", handler);
         }
 
+        // Unreleased (master) builds refuse to start without this flag.
         cmd.arg(format!("-Declair.datadir={}", eclair_dir.display()))
+            .arg("-Declair.allow-unsafe-startup=true")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
