@@ -63,4 +63,10 @@ pub enum Violation {
     /// - it reuses a per-commitment point from a previously revealed key.
     #[error("invalid channel_ready for channel_id {0}: {1}")]
     InvalidChannelReady(ChannelId, String),
+
+    /// The target's `revoke_and_ack` broke a BOLT 2 requirement. The reason
+    /// names the breached requirement, one of:
+    /// - it names a `channel_id` we have no channel tracked for.
+    #[error("invalid revoke_and_ack for channel_id {0}: {1}")]
+    InvalidRevokeAndAck(ChannelId, String),
 }
