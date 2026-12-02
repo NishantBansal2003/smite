@@ -240,6 +240,12 @@ pub enum Operation {
     ///   6: `node_id` (`Point`) -- the onion's final hop
     ///   7: `payment_secret` (`PaymentField`) -- the onion's payment secret
     SendUpdateAddHtlc,
+    /// Build and send a `commitment_signed` message (BOLT 2, type 132) for the
+    /// channel's next commitment.
+    ///
+    /// Inputs (1):
+    ///   0: `channel_id` (`ChannelId`)
+    SendCommitmentSigned,
     /// Build and send a `shutdown` message (BOLT 2, type 38).
     /// Produces a `SentShutdown` variable.
     ///
@@ -593,6 +599,7 @@ impl fmt::Display for Operation {
                 write!(f, "SendChannelReady{{include_alias={include_alias}}}")
             }
             Self::SendUpdateAddHtlc => write!(f, "SendUpdateAddHtlc"),
+            Self::SendCommitmentSigned => write!(f, "SendCommitmentSigned"),
             Self::SendShutdown => write!(f, "SendShutdown"),
             Self::RecvAcceptChannel => write!(f, "RecvAcceptChannel"),
             Self::RecvFundingSigned => write!(f, "RecvFundingSigned"),
@@ -643,6 +650,7 @@ impl Operation {
             Self::SendMessage
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc
+            | Self::SendCommitmentSigned
             | Self::RecvChannelReady
             | Self::MineBlocks(_)
             | Self::BroadcastTransaction => None,
@@ -780,6 +788,9 @@ impl Operation {
                 VariableType::Point,        // node_id
                 VariableType::PaymentField, // payment_secret
             ],
+            Self::SendCommitmentSigned => vec![
+                VariableType::ChannelId, // channel_id
+            ],
             Self::SendShutdown => vec![
                 VariableType::ChannelId, // channel_id
                 VariableType::Bytes,     // scriptpubkey
@@ -834,6 +845,7 @@ impl Operation {
             | Self::SendFundingCreated
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc
+            | Self::SendCommitmentSigned
             | Self::SendShutdown
             | Self::RecvFundingSigned
             | Self::RecvChannelReady
@@ -888,6 +900,7 @@ impl Operation {
             | Self::SendFundingCreated
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc
+            | Self::SendCommitmentSigned
             | Self::SendShutdown
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned
@@ -943,12 +956,14 @@ impl Operation {
             // `CreateFundingTransaction` selects coins from the wallet, whose
             // contents change as transactions are created and broadcast.
             // `SendFundingCreated` builds its message from the recorded
-            // negotiation and channel state. The `Recv` operations read
+            // negotiation and channel state. `SendCommitmentSigned` signs the
+            // commitment built from the channel state. The `Recv` operations read
             // whatever the target sends us. `MineBlocks` also mines whatever
             // the private mempool holds, `BroadcastTransaction` dedups against
             // it, and `LookupShortChannelId` reads chain state.
             Self::CreateFundingTransaction
             | Self::SendFundingCreated
+            | Self::SendCommitmentSigned
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned
             | Self::RecvChannelReady
@@ -1007,6 +1022,7 @@ impl Operation {
             | Self::SendOpenChannel
             | Self::SendFundingCreated
             | Self::SendUpdateAddHtlc
+            | Self::SendCommitmentSigned
             | Self::SendShutdown
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned
